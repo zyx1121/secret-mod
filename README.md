@@ -6,7 +6,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/zyx1121/secret-mod/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/zyx1121/secret-mod/actions)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-mod-d97757?style=flat-square)](https://github.com/anthropics/claude-code/tree/main/mods)
-[![macOS](https://img.shields.io/badge/macOS-only-000000?style=flat-square&logo=apple)](hooks)
+[![macOS](https://img.shields.io/badge/macOS%20%2B%20Linux%20read--only-000000?style=flat-square&logo=apple)](hooks)
 [![License](https://img.shields.io/github/license/zyx1121/secret-mod?style=flat-square)](LICENSE)
 
 **English** | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md)
@@ -79,7 +79,7 @@ For the secret `nycu-portal`, `run` sets:
 - A value you paste into the prompt yourself is not masked.
 - When the keychain cannot be read (locked, or over ssh), tool results are withheld until it can.
 - The form shows what you type in plain text.
-- macOS only.
+- The form and the keychain need macOS. On another system the mod is read-only: it reads the sops file through a  command on the PATH (, , ), so ,  and the masking work, and  and  say to use the Mac.
 
 ## For AI agents
 
