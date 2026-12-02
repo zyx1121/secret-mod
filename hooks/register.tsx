@@ -70,10 +70,11 @@ async function readAccount($: any, name: string): Promise<string> {
 }
 
 // An age identity decrypts the whole encrypted file, so it is masked like a
-// secret. sops takes it from SOPS_AGE_KEY or from the key file.
+// secret. sops takes it from SOPS_AGE_KEY or from the key file, which may sit
+// under XDG_CONFIG_HOME.
 async function readAgeKeys($: any): Promise<string[]> {
   const r = await $.process.run(
-    ['sh', '-c', 'printf "%s\\n" "${SOPS_AGE_KEY:-}"; cat "${SOPS_AGE_KEY_FILE:-$HOME/.config/sops/age/keys.txt}" 2>/dev/null; true'],
+    ['sh', '-c', 'printf "%s\\n" "${SOPS_AGE_KEY:-}"; cat "${SOPS_AGE_KEY_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/sops/age/keys.txt}" "$HOME/.config/sops/age/keys.txt" 2>/dev/null; true'],
     { timeoutMs: 5_000 },
   )
   return String(r.stdout).match(/AGE-SECRET-KEY-[A-Z0-9]+/g) ?? []

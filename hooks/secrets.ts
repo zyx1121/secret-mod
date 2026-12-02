@@ -247,7 +247,9 @@ function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: { cmd: Cmd; 
 
 // Programs that run another program: the one they run is what a rule judges.
 const WRAPPERS = new Set(['env', 'sudo', 'command', 'exec', 'nohup', 'time', 'timeout', 'nice', 'xargs', 'builtin', 'doas'])
-const KEY_PATH_SAFE = new Set(['ls', 'stat', 'test', '[', 'age-keygen', 'chmod', 'mkdir', 'git'])
+const KEY_PATH_SAFE = new Set(['ls', 'stat', 'test', '[', 'age-keygen', 'chmod', 'mkdir'])
+// Programs that search, describe or print: a tool name in their arguments is text.
+const READERS = new Set(['grep', 'rg', 'git', 'gh', 'man', 'which', 'type', 'echo', 'printf', 'docker', 'podman'])
 
 // Index of the program a command runs: after variable assignments, wrappers,
 // their flags, and the one word that follows a flag (its argument) or is a number.
@@ -286,23 +288,34 @@ function cmdReads(words: Cmd, depth: number): boolean {
     if (pre.some(a => /^-[a-z]*i/.test(a))) return true
     if (sub >= 0 && ['export', 'interactive'].includes(args[sub]!)) return true
   }
-  // The file backend. These rules look at the program a command runs, so a
-  // search pattern or a commit message that names a tool is left alone.
+  // The file backend. A wrapper can sit in front of a tool (`stdbuf sops`,
+  // `find -exec sops`), and no list holds every wrapper, so each word that
+  // names a tool is judged with the words after it. Programs that only search
+  // or describe (`rg sops`, `git grep sops`) are left alone.
   const at2 = program(words)
   const prog = at2 < 0 ? '' : base(words[at2]!)
-  const args = at2 < 0 ? [] : words.slice(at2 + 1)
-  const sub = args.find(a => !a.startsWith('-'))
-  // kilo-secrets: only the commands that print no value may run.
-  if (prog === 'kilo-secrets' && sub !== undefined && !['list', 'meta', 'export'].includes(sub)) return true
-  // sops: its default action opens the decrypted file, and a flag can decrypt
-  // in several spellings, so only the commands that never decrypt may run.
-  if (prog === 'sops') {
-    const safe = sub !== undefined && ['encrypt', 'updatekeys', 'filestatus', 'groups'].includes(sub)
-    const info = sub === undefined && args.every(a => ['--version', '-v', '--help', '-h', 'help', 'version'].includes(a))
-    if (!safe && !info) return true
-    if (args.some(a => /^(-d|--decrypt)(=|$)/.test(a))) return true
+  if (!READERS.has(prog)) {
+    for (let i = 0; i < words.length; i++) {
+      const tool = base(words[i]!)
+      if (!FILE_TOOLS.has(tool)) continue
+      const args = words.slice(i + 1)
+      const sub = args.find(a => !a.startsWith('-'))
+      // kilo-secrets: only the commands that print no value may run.
+      if (tool === 'kilo-secrets' && sub !== undefined && !['list', 'meta', 'export'].includes(sub)) return true
+      // sops: its default action opens the decrypted file, and a flag can
+      // decrypt in several spellings, so only the commands that never decrypt may run.
+      if (tool === 'sops') {
+        const safe = sub !== undefined && ['encrypt', 'updatekeys', 'filestatus', 'groups'].includes(sub)
+        const info = sub === undefined && args.every(a => ['--version', '-v', '--help', '-h'].includes(a))
+        if (!safe && !info) return true
+        if (args.some(a => /^(-d|--decrypt)(=|$)/.test(a))) return true
+      }
+      if ((tool === 'age' || tool === 'rage') && args.some(a => /^--decrypt(=|$)/.test(a) || /^-[a-zA-Z]{0,3}d[a-zA-Z]{0,3}$/.test(a))) return true
+    }
+    // An argument that holds a whole command (`env -S "…"`, `script -c "…"`,
+    // `watch "…"`) is judged as one.
+    if (depth <= 4) for (const w of words) if (/\s/.test(w) && readsKeychain(w, depth + 1)) return true
   }
-  if ((prog === 'age' || prog === 'rage') && args.some(a => /^--decrypt(=|$)/.test(a) || /^-[a-zA-Z]*d/.test(a))) return true
   // The age identity file opens every secret. Programs that only look at the
   // file's name or mode may take its path; masking covers the other routes.
   if (!KEY_PATH_SAFE.has(prog) && words.some(w => /sops\/age(\/|$)/.test(w))) return true
