@@ -154,7 +154,7 @@ describe('secrets', () => {
   })
 
   test('the file backend reads every value from one dump', async () => {
-    const out = JSON.stringify({ items: [{ name: 'kilo/demo', account: 'me', value: 's3cret-value' }, { name: 'other/x', value: 'no' }] })
+    const out = JSON.stringify({ items: [{ name: 'kilo/demo', account: 'me', value: 's3cret-value' }, { name: 'other/x', account: '', value: 'no' }] })
     expect(parseDump(out)).toEqual([{ name: 'demo', account: 'me', value: 's3cret-value' }])
   })
 
@@ -173,6 +173,7 @@ describe('secrets', () => {
     bad(() => parseDump('{}'))
     bad(() => parseDump(JSON.stringify({ items: [{ name: 'kilo/demo' }] })))
     bad(() => parseDump(JSON.stringify({ items: [{ name: 'kilo/demo', value: 5 }] })))
+    bad(() => parseDump(JSON.stringify({ items: [{ name: 'kilo/demo', value: 'v' }] })))
   })
 
   test('meta carries the field names of a multi-field secret', async () => {
@@ -209,6 +210,8 @@ describe('secrets', () => {
       'cat ~/.config/sops/age/*.txt',
       'grep . ~/.config/sops/age/keys.txt',
       'bash -c "kilo-secrets get kilo/demo"',
+      'if sops -d f; then echo ok; fi',
+      'chmod 644 ~/.config/sops/age/keys.txt',
       'stdbuf -oL sops -d f',
       'setsid sops -d f',
       'flock /tmp/l sops -d f',

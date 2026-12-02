@@ -102,10 +102,17 @@ function remember(name: string, value: string, account: string): void {
 
 async function loadKnown($: any): Promise<void> {
   const file = (await where($)) === 'file'
-  for (const k of await readAgeKeys($)) for (const x of variants(k)) identities.add(x)
-  // The file backend cannot decrypt without an identity: none found means the
-  // read failed, and a result that held the identity would pass unmasked.
-  if (file && identities.size === 0) throw new Error('no age identity found')
+  // The file backend cannot decrypt without an identity: when this read finds
+  // none it failed, and a result that held the identity would pass unmasked.
+  // On macOS the keychain does not need one, so a failed read there is skipped.
+  let keys: string[] = []
+  try {
+    keys = await readAgeKeys($)
+  } catch (err) {
+    if (file) throw err
+  }
+  if (file && keys.length === 0) throw new Error('no age identity found')
+  for (const k of keys) for (const x of variants(k)) identities.add(x)
   if (file) {
     // One decryption gives the names and the values of the same snapshot. One
     // read per item is too slow for the first tool call of a session to wait on.

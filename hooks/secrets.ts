@@ -77,14 +77,15 @@ export function parseMeta(stdout: string): Item[] {
 }
 
 // Parses `kilo-secrets dump` output: every secret with its value, from one
-// decryption. An item without a string value would go unmasked, so it throws.
+// decryption. An item without a string value would go unmasked, and one
+// without its account would lose the user:secret pair masks, so both throw.
 export function parseDump(stdout: string): { name: string; account: string; value: string }[] {
   const data = JSON.parse(stdout) as { items?: unknown }
   if (!Array.isArray(data.items)) throw new Error('kilo-secrets dump: no items')
   const out: { name: string; account: string; value: string }[] = []
   for (const it of data.items as { name?: unknown; account?: unknown; value?: unknown }[]) {
-    if (typeof it?.name !== 'string' || typeof it.value !== 'string') throw new Error('kilo-secrets dump: an item has no name or value')
-    if (it.name.startsWith(PREFIX)) out.push({ name: it.name.slice(PREFIX.length), account: String(it.account ?? ''), value: it.value })
+    if (typeof it?.name !== 'string' || typeof it.value !== 'string' || typeof it.account !== 'string') throw new Error('kilo-secrets dump: an item has no name, account or value')
+    if (it.name.startsWith(PREFIX)) out.push({ name: it.name.slice(PREFIX.length), account: it.account, value: it.value })
   }
   return out
 }
@@ -247,7 +248,7 @@ function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: { cmd: Cmd; 
 
 // Programs that run another program: the one they run is what a rule judges.
 const WRAPPERS = new Set(['env', 'sudo', 'command', 'exec', 'nohup', 'time', 'timeout', 'nice', 'xargs', 'builtin', 'doas'])
-const KEY_PATH_SAFE = new Set(['ls', 'stat', 'test', '[', 'age-keygen', 'chmod', 'mkdir'])
+const KEY_PATH_SAFE = new Set(['ls', 'stat', 'test', '[', 'age-keygen'])
 // Programs that search, describe or print: a tool name in their arguments is text.
 const READERS = new Set(['grep', 'rg', 'git', 'gh', 'man', 'which', 'type', 'echo', 'printf', 'docker', 'podman'])
 
@@ -317,7 +318,7 @@ function cmdReads(words: Cmd, depth: number): boolean {
     if (depth <= 4) for (const w of words) if (/\s/.test(w) && readsKeychain(w, depth + 1)) return true
   }
   // The age identity file opens every secret. Programs that only look at the
-  // file's name or mode may take its path; masking covers the other routes.
+  // file's name or mode, and change nothing, may take its path; masking covers the other routes.
   if (!KEY_PATH_SAFE.has(prog) && words.some(w => /sops\/age(\/|$)/.test(w))) return true
   for (let i = 0; i < words.length; i++) {
     if (SHELLS.has(base(words[i]!)) || base(words[i]!) === 'eval') {
