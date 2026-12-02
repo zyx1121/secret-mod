@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseItems, readsKeychain, toHex, variants } from '../hooks/secrets'
+import { envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, toHex, variants } from '../hooks/secrets'
 
 describe('secrets', () => {
   test('names map to env vars', async () => {
@@ -138,6 +138,46 @@ describe('secrets', () => {
       'cat <<EOF\nsecurity find-generic-password -w -s kilo/x\nEOF',
       'sh <<EOF\necho hello\nEOF',
       'git commit -F- <<EOF\nmention find-generic-password and -w in a message\nEOF',
+    ]) expect(readsKeychain(c)).toBe(false)
+  })
+
+  test('the file backend lists items from kilo-secrets meta', async () => {
+    const out = JSON.stringify({ modified: '2026-12-02T06:04:16Z', items: [
+      { name: 'kilo/zeta', account: 'token', comment: 'z' },
+      { name: 'kilo/alpha', account: 'me@x.tw', comment: 'a' },
+      { name: 'other/skip', account: '', comment: '' },
+    ] })
+    expect(parseMeta(out)).toEqual([
+      { name: 'alpha', account: 'me@x.tw', comment: 'a', modified: '2026-12-02T06:04:16Z' },
+      { name: 'zeta', account: 'token', comment: 'z', modified: '2026-12-02T06:04:16Z' },
+    ])
+  })
+
+  test('the file backend reads every value from one dump', async () => {
+    const out = JSON.stringify({ items: [{ name: 'kilo/demo', value: 's3cret-value' }, { name: 'other/x', value: 'no' }] })
+    expect([...parseDump(out)]).toEqual([['demo', 's3cret-value']])
+  })
+
+  test('commands that read the file backend are caught', async () => {
+    for (const c of [
+      'kilo-secrets get kilo/demo',
+      'kilo-secrets dump',
+      '~/.local/bin/kilo-secrets get demo account',
+      'x=$(kilo-secrets get kilo/demo)',
+      'sops decrypt kilo.enc.json',
+      'sops -d --extract \'["kilo/demo"]["value"]\' kilo.enc.json',
+      'sops exec-env kilo.enc.json env',
+      'age -d -i key.txt file.age',
+      'cat ~/.config/sops/age/keys.txt',
+      'bash -c "kilo-secrets get kilo/demo"',
+    ]) expect(readsKeychain(c)).toBe(true)
+    for (const c of [
+      'kilo-secrets list',
+      'kilo-secrets meta',
+      'sops updatekeys kilo.enc.json',
+      'sops --version',
+      'git commit -m "kilo-secrets get is blocked"',
+      'age-keygen -y key.pub',
     ]) expect(readsKeychain(c)).toBe(false)
   })
 })

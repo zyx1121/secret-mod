@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { SecretMeta, SecretRequest } from '../types'
-import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseItems, PREFIX, readsKeychain, toHex, variants } from './secrets'
+import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseDump, parseItems, parseMeta, PREFIX, readsKeychain, toHex, variants } from './secrets'
 
 // Values never leave this module: the model gets names, env var names and
 // masked output only.
@@ -19,20 +19,56 @@ const text = (s: string) => ({ result: s })
 const fail = (s: string) => ({ result: s, isError: true as const })
 const quote = (s: string) => `"${s.replace(/["\\\n]/g, ' ')}"`
 
-// `security dump-keychain` without -d prints attributes only, never values.
+// Where the secrets live. On macOS: the login keychain. On any other system:
+// the encrypted file that `kilo-secrets` decrypts with this machine's own age
+// key. That file is exported from the keychain, so it is read-only here.
+type Backend = 'keychain' | 'file'
+let backend: Promise<Backend> | undefined
+function where($: any): Promise<Backend> {
+  return (backend ??= $.process
+    .run(['uname', '-s'])
+    .then((r: any) => (String(r.stdout).trim() === 'Darwin' ? 'keychain' : 'file')))
+}
+
+const READ_ONLY =
+  'secret-mod: on this machine the secrets come from the encrypted file that the Mac exports, so they are read-only here. ' +
+  'Add, change or delete the secret on the Mac (workbench); it arrives here within a few minutes.'
+
+// Neither listing prints a value: `security dump-keychain` without -d gives
+// attributes only, and `kilo-secrets meta` gives name, account and comment.
 async function listItems($: any): Promise<Item[]> {
+  if ((await where($)) === 'file') {
+    const r = await $.process.run(['kilo-secrets', 'meta'], { timeoutMs: 20_000 })
+    if (r.exitCode !== 0) throw new Error('kilo-secrets meta failed')
+    return parseMeta(r.stdout)
+  }
   const { stdout } = await $.process.run(['security', 'dump-keychain'], { timeoutMs: 20_000 })
   return parseItems(stdout)
 }
 
 async function readValue($: any, name: string, timeoutMs = 30_000): Promise<string | undefined> {
+  if ((await where($)) === 'file') {
+    // kilo-secrets writes the value as stored: there is no added newline to strip.
+    const r = await $.process.run(['kilo-secrets', 'get', PREFIX + name], { timeoutMs })
+    return r.exitCode === 0 ? r.stdout : undefined
+  }
   const r = await $.process.run(['security', 'find-generic-password', '-s', PREFIX + name, '-w'], { timeoutMs })
   return r.exitCode === 0 ? r.stdout.replace(/\n$/, '') : undefined
 }
 
 async function readAccount($: any, name: string): Promise<string> {
+  if ((await where($)) === 'file') {
+    const r = await $.process.run(['kilo-secrets', 'get', PREFIX + name, 'account'])
+    return r.exitCode === 0 ? r.stdout : ''
+  }
   const r = await $.process.run(['security', 'find-generic-password', '-s', PREFIX + name])
   return keychainAttr(r.stdout, 'acct')
+}
+
+// The age key decrypts every secret of the file backend, so it is masked like one.
+async function readAgeKeys($: any): Promise<string[]> {
+  const r = await $.process.run(['sh', '-c', 'cat "${SOPS_AGE_KEY_FILE:-$HOME/.config/sops/age/keys.txt}"'], { timeoutMs: 5_000 })
+  return r.exitCode === 0 ? (String(r.stdout).match(/AGE-SECRET-KEY-[A-Z0-9]+/g) ?? []) : []
 }
 
 // Every kilo/ value with its encodings, for masking other tools' results.
@@ -49,11 +85,23 @@ let loading: Promise<void> | undefined
 
 async function loadKnown($: any): Promise<void> {
   const items = await listItems($)
+  // The file backend decrypts once for all values: one read per item is too
+  // slow for the first tool call of a session to wait on.
+  let all: Map<string, string> | undefined
+  if ((await where($)) === 'file') {
+    const keys = await readAgeKeys($)
+    if (keys.length) values.set('age-key', new Set(keys.flatMap(variants)))
+    if (items.some(it => seen.get(it.name) !== it.modified)) {
+      const r = await $.process.run(['kilo-secrets', 'dump'], { timeoutMs: 20_000 })
+      if (r.exitCode !== 0) throw new Error('kilo-secrets dump failed')
+      all = parseDump(r.stdout)
+    }
+  }
   for (const it of items) {
     if (seen.get(it.name) === it.modified) continue
     let value: string | undefined
     try {
-      value = await readValue($, it.name, 5_000)
+      value = all ? all.get(it.name) : await readValue($, it.name, 5_000)
     } catch {
       value = undefined
     }
@@ -148,7 +196,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'ask',
       description:
-        'Ask Loki to type a credential into a form. The value is saved to the macOS login keychain as kilo/<name>; you never see it. Returns at once: a message arrives when Loki saves or cancels, so end your turn after calling. Then use the run tool with the name.',
+        'Ask Loki to type a credential into a form. The value is saved to the macOS login keychain as kilo/<name>; you never see it. Works on macOS only: elsewhere the secrets are read-only. Returns at once: a message arrives when Loki saves or cancels, so end your turn after calling. Then use the run tool with the name.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -167,7 +215,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'run',
       description:
-        'Run a shell command (zsh -c) with keychain secrets as env vars. For secret "nycu-portal": NYCU_PORTAL is the stored value, NYCU_PORTAL_ACCOUNT the account, and NYCU_PORTAL_<FIELD> each field of a multi-field secret. Secret values in the output are replaced by [kilo/<name>]. Never print a value on purpose.',
+        'Run a shell command (zsh -c on macOS, bash -c elsewhere) with kilo/ secrets as env vars. For secret "nycu-portal": NYCU_PORTAL is the stored value, NYCU_PORTAL_ACCOUNT the account, and NYCU_PORTAL_<FIELD> each field of a multi-field secret. Secret values in the output are replaced by [kilo/<name>]. Never print a value on purpose.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -199,6 +247,7 @@ export const register: Register = on => {
   on('tool.call', { tool: 'mcp__secret-mod__ask' }, async ($, e: any) => {
     const name = String(e.name ?? '').replace(/^kilo\//, '')
     if (!NAME.test(name)) return fail('name must be lowercase letters, digits and hyphens.')
+    if ((await where($)) === 'file') return fail(READ_ONLY)
     const fields: string[] = Array.isArray(e.fields) && e.fields.length ? e.fields.map(String) : ['password']
     if (!fields.every(f => FIELD.test(f)) || new Set(fields).size !== fields.length)
       return fail('fields must be unique lowercase names like "password" or "api_key".')
@@ -222,6 +271,7 @@ export const register: Register = on => {
   on('tool.call', { tool: 'mcp__secret-mod__delete' }, async ($: any, e: any) => {
     const name = String(e.name ?? '').replace(/^kilo\//, '')
     if (!NAME.test(name)) return fail('name must be lowercase letters, digits and hyphens.')
+    if ((await where($)) === 'file') return fail(READ_ONLY)
     if ((await readValue($, name)) === undefined) return fail(`No keychain item ${PREFIX}${name}.`)
     let answer = 'Keep'
     try {
@@ -286,7 +336,8 @@ export const register: Register = on => {
     const timeoutMs = Math.min(Math.max(Number(e.timeout_ms) || 120_000, 1_000), 600_000)
     let r
     try {
-      r = await $.process.run(['/bin/zsh', '-c', String(e.command)], { env, cwd: e.cwd, timeoutMs })
+      const shell = (await where($)) === 'file' ? '/bin/bash' : '/bin/zsh'
+      r = await $.process.run([shell, '-c', String(e.command)], { env, cwd: e.cwd, timeoutMs })
     } catch (err) {
       return fail(mask(mask(`The command did not finish: ${String(err)}`, masks), known))
     }

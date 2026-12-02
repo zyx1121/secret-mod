@@ -60,6 +60,30 @@ export function parseItems(stdout: string): Item[] {
   return items.sort((a, b) => a.name.localeCompare(b.name))
 }
 
+// Parses `kilo-secrets meta` output: every item shares the time the file last
+// changed, so one change re-reads them all.
+export function parseMeta(stdout: string): Item[] {
+  const data = JSON.parse(stdout) as { modified?: string; items?: { name?: string; account?: string; comment?: string }[] }
+  const items: Item[] = []
+  for (const it of data.items ?? []) {
+    const service = String(it.name ?? '')
+    if (!service.startsWith(PREFIX)) continue
+    items.push({ name: service.slice(PREFIX.length), account: String(it.account ?? ''), comment: String(it.comment ?? ''), modified: String(data.modified ?? '') })
+  }
+  return items.sort((a, b) => a.name.localeCompare(b.name))
+}
+
+// Parses `kilo-secrets dump` output into name -> value.
+export function parseDump(stdout: string): Map<string, string> {
+  const data = JSON.parse(stdout) as { items?: { name?: string; value?: string }[] }
+  const out = new Map<string, string>()
+  for (const it of data.items ?? []) {
+    const service = String(it.name ?? '')
+    if (service.startsWith(PREFIX)) out.set(service.slice(PREFIX.length), String(it.value ?? ''))
+  }
+  return out
+}
+
 // Encodings a command can print a value in: raw, base64 (with and without the
 // newline `echo` adds), URL encoding and hex.
 export function variants(v: string): string[] {
@@ -230,6 +254,15 @@ function cmdReads(words: Cmd, depth: number): boolean {
     if (pre.some(a => /^-[a-z]*i/.test(a))) return true
     if (sub >= 0 && ['export', 'interactive'].includes(args[sub]!)) return true
   }
+  // The file backend: `kilo-secrets get`, `dump` and `restore` print or move values,
+  // `sops` and `age` decrypt the file, and the age key file opens all of it.
+  const ks = words.findIndex(w => base(w) === 'kilo-secrets')
+  if (ks >= 0 && words.slice(ks + 1).some(a => a === 'get' || a === 'dump' || a === 'restore')) return true
+  const sops = words.findIndex(w => base(w) === 'sops')
+  if (sops >= 0 && words.slice(sops + 1).some(a => ['decrypt', '-d', '--decrypt', 'exec-env', 'exec-file', 'edit'].includes(a))) return true
+  const age = words.findIndex(w => base(w) === 'age')
+  if (age >= 0 && words.slice(age + 1).some(a => a === '--decrypt' || /^-[a-zA-Z]*d/.test(a))) return true
+  if (words.some(w => w.includes('sops/age/keys.txt') || w.includes('SOPS_AGE_KEY'))) return true
   for (let i = 0; i < words.length; i++) {
     if (SHELLS.has(base(words[i]!)) || base(words[i]!) === 'eval') {
       const rest = words.slice(i + 1)
