@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseItems, readsKeychain, toHex, variants } from '../hooks/secrets'
+import { envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, toHex, variants } from '../hooks/secrets'
 
 describe('secrets', () => {
   test('names map to env vars', async () => {
@@ -138,6 +138,114 @@ describe('secrets', () => {
       'cat <<EOF\nsecurity find-generic-password -w -s kilo/x\nEOF',
       'sh <<EOF\necho hello\nEOF',
       'git commit -F- <<EOF\nmention find-generic-password and -w in a message\nEOF',
+    ]) expect(readsKeychain(c)).toBe(false)
+  })
+
+  test('the file backend lists items from kilo-secrets meta', async () => {
+    const out = JSON.stringify({ modified: '2026-12-02T06:04:16Z', items: [
+      { name: 'kilo/zeta', account: 'token', comment: 'z' },
+      { name: 'kilo/alpha', account: 'me@x.tw', comment: 'a' },
+      { name: 'other/skip', account: '', comment: '' },
+    ] })
+    expect(parseMeta(out)).toEqual([
+      { name: 'alpha', account: 'me@x.tw', comment: 'a', modified: '2026-12-02T06:04:16Z' },
+      { name: 'zeta', account: 'token', comment: 'z', modified: '2026-12-02T06:04:16Z' },
+    ])
+  })
+
+  test('the file backend reads every value from one dump', async () => {
+    const out = JSON.stringify({ items: [{ name: 'kilo/demo', account: 'me', value: 's3cret-value' }, { name: 'other/x', account: '', value: 'no' }] })
+    expect(parseDump(out)).toEqual([{ name: 'demo', account: 'me', value: 's3cret-value' }])
+  })
+
+  test('a broken backend reply throws instead of reading as an empty store', async () => {
+    const bad = (f: () => unknown) => {
+      let threw = false
+      try {
+        f()
+      } catch {
+        threw = true
+      }
+      expect(threw).toBe(true)
+    }
+    bad(() => parseMeta('{}'))
+    bad(() => parseMeta('not json'))
+    bad(() => parseDump('{}'))
+    bad(() => parseDump(JSON.stringify({ items: [{ name: 'kilo/demo' }] })))
+    bad(() => parseDump(JSON.stringify({ items: [{ name: 'kilo/demo', value: 5 }] })))
+    bad(() => parseDump(JSON.stringify({ items: [{ name: 'kilo/demo', value: 'v' }] })))
+  })
+
+  test('meta carries the field names of a multi-field secret', async () => {
+    const out = JSON.stringify({ modified: 'r1', items: [{ name: 'kilo/smtp', account: 'token', comment: '', fields: ['user', 'password'] }] })
+    expect(parseMeta(out)[0]!.fields).toEqual(['user', 'password'])
+  })
+
+  test('a value is masked in the JSON escaping of Go programs', async () => {
+    expect(variants('tok&en<long>1')).toContain('tok\\u0026en\\u003clong\\u003e1')
+  })
+
+  test('commands that read the file backend are caught', async () => {
+    for (const c of [
+      'kilo-secrets get kilo/demo',
+      'kilo-secrets dump',
+      'kilo-secrets restore',
+      '~/.local/bin/kilo-secrets get demo account',
+      'x=$(kilo-secrets get kilo/demo)',
+      'env FOO=1 kilo-secrets dump',
+      'sops decrypt kilo.enc.json',
+      'sops -d --extract \'["kilo/demo"]["value"]\' kilo.enc.json',
+      'sops -d=1 kilo.enc.json',
+      'sops --decrypt=true kilo.enc.json',
+      'sops kilo.enc.json',
+      'EDITOR=cat sops kilo.enc.json',
+      'sops exec-env kilo.enc.json env',
+      'sops edit kilo.enc.json',
+      'sudo -u root sops kilo.enc.json',
+      'timeout 5 sops -d kilo.enc.json',
+      'age -d -i key.txt file.age',
+      'age --decrypt file.age',
+      'rage -d file.age',
+      'cat ~/.config/sops/age/keys.txt',
+      'cat ~/.config/sops/age/*.txt',
+      'grep . ~/.config/sops/age/keys.txt',
+      'bash -c "kilo-secrets get kilo/demo"',
+      'if sops -d f; then echo ok; fi',
+      'chmod 644 ~/.config/sops/age/keys.txt',
+      'stdbuf -oL sops -d f',
+      'setsid sops -d f',
+      'flock /tmp/l sops -d f',
+      'find . -name kilo.enc.json -exec sops -d {} ;',
+      'watch -n1 sops -d f',
+      'env -S "sops -d f"',
+      'script -qc "sops -d f" /dev/null',
+      'ionice -c3 kilo-secrets dump',
+      'chronic kilo-secrets dump',
+      'taskset 1 sops -d f',
+      'strace -o /dev/null sops -d f',
+      'git diff --no-index /dev/null ~/.config/sops/age/keys.txt',
+    ]) expect(readsKeychain(c)).toBe(true)
+    for (const c of [
+      'rg sops hooks/',
+      'git grep sops',
+      'cd ~/.local/share/kilo-secrets',
+      'kilo-secrets list',
+      'kilo-secrets meta',
+      'kilo-secrets',
+      'sops updatekeys kilo.enc.json',
+      'sops encrypt --in-place new.json',
+      'sops --version',
+      'git commit -m "kilo-secrets get is blocked"',
+      'git commit -m "document SOPS_AGE_KEY_FILE"',
+      'git commit -m "sops -d is blocked"',
+      'git grep -n SOPS_AGE_KEY_FILE',
+      'git grep -e kilo-secrets -e get',
+      'rg SOPS_AGE_KEY hooks/',
+      'ls -l ~/.config/sops/age/keys.txt',
+      'docker run --name age -d nginx',
+      'find age -maxdepth 1',
+      'git -C ~/.local/share/kilo-secrets restore f',
+      'age-keygen -y ~/.config/sops/age/keys.txt',
     ]) expect(readsKeychain(c)).toBe(false)
   })
 })
