@@ -54,7 +54,7 @@ export CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1
 - 你自己貼進對話的值不會遮。
 - 讀不到 keychain 時（上鎖或經 ssh），tool 結果會先扣住，直到讀得到。
 - 表單輸入是明碼顯示。
-- 表單與鑰匙圈需要 macOS。其他系統是唯讀：透過 PATH 上的 (、、)讀 sops 加密檔，、 與遮蔽照常運作， 與  會請你回 Mac 操作。
+- 表單與鑰匙圈需要 macOS。其他系統是唯讀：透過 PATH 上的 `kilo-secrets`(`meta`、`dump`、`get`)讀 sops 加密檔，`list`、`run` 與遮蔽照常運作，`ask` 與 `delete` 會請你回 Mac 操作。
 
 ## 授權
 

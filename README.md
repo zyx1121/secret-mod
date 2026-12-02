@@ -79,7 +79,7 @@ For the secret `nycu-portal`, `run` sets:
 - A value you paste into the prompt yourself is not masked.
 - When the keychain cannot be read (locked, or over ssh), tool results are withheld until it can.
 - The form shows what you type in plain text.
-- The form and the keychain need macOS. On another system the mod is read-only: it reads the sops file through a  command on the PATH (, , ), so ,  and the masking work, and  and  say to use the Mac.
+- The form and the keychain need macOS. On another system the mod is read-only: it reads the sops file through a `kilo-secrets` command on the PATH (`meta`, `dump`, `get`), so `list`, `run` and the masking work, and `ask` and `delete` say to use the Mac.
 
 ## For AI agents
 
