@@ -44,7 +44,7 @@ export function keychainAttr(block: string, key: string): string {
   return new TextDecoder().decode(bytes)
 }
 
-export type Item = { name: string; account: string; comment: string; modified: string }
+export type Item = { name: string; account: string; comment: string; modified: string; fields?: string[] }
 
 // Parses `security dump-keychain` output (attributes only) into the items of this mod.
 export function parseItems(stdout: string): Item[] {
@@ -62,24 +62,29 @@ export function parseItems(stdout: string): Item[] {
 
 // Parses `kilo-secrets meta` output: every item shares the time the file last
 // changed, so one change re-reads them all.
+// A reply that lacks the list is a broken reply, not an empty store: it throws.
 export function parseMeta(stdout: string): Item[] {
-  const data = JSON.parse(stdout) as { modified?: string; items?: { name?: string; account?: string; comment?: string }[] }
+  const data = JSON.parse(stdout) as { modified?: unknown; items?: unknown }
+  if (!Array.isArray(data.items)) throw new Error('kilo-secrets meta: no items')
   const items: Item[] = []
-  for (const it of data.items ?? []) {
-    const service = String(it.name ?? '')
-    if (!service.startsWith(PREFIX)) continue
-    items.push({ name: service.slice(PREFIX.length), account: String(it.account ?? ''), comment: String(it.comment ?? ''), modified: String(data.modified ?? '') })
+  for (const it of data.items as { name?: unknown; account?: unknown; comment?: unknown; fields?: unknown }[]) {
+    if (typeof it?.name !== 'string') throw new Error('kilo-secrets meta: an item has no name')
+    if (!it.name.startsWith(PREFIX)) continue
+    const fields = Array.isArray(it.fields) ? it.fields.filter((f): f is string => typeof f === 'string' && FIELD.test(f)) : undefined
+    items.push({ name: it.name.slice(PREFIX.length), account: String(it.account ?? ''), comment: String(it.comment ?? ''), modified: String(data.modified ?? ''), ...(fields ? { fields } : {}) })
   }
   return items.sort((a, b) => a.name.localeCompare(b.name))
 }
 
-// Parses `kilo-secrets dump` output into name -> value.
-export function parseDump(stdout: string): Map<string, string> {
-  const data = JSON.parse(stdout) as { items?: { name?: string; value?: string }[] }
-  const out = new Map<string, string>()
-  for (const it of data.items ?? []) {
-    const service = String(it.name ?? '')
-    if (service.startsWith(PREFIX)) out.set(service.slice(PREFIX.length), String(it.value ?? ''))
+// Parses `kilo-secrets dump` output: every secret with its value, from one
+// decryption. An item without a string value would go unmasked, so it throws.
+export function parseDump(stdout: string): { name: string; account: string; value: string }[] {
+  const data = JSON.parse(stdout) as { items?: unknown }
+  if (!Array.isArray(data.items)) throw new Error('kilo-secrets dump: no items')
+  const out: { name: string; account: string; value: string }[] = []
+  for (const it of data.items as { name?: unknown; account?: unknown; value?: unknown }[]) {
+    if (typeof it?.name !== 'string' || typeof it.value !== 'string') throw new Error('kilo-secrets dump: an item has no name or value')
+    if (it.name.startsWith(PREFIX)) out.push({ name: it.name.slice(PREFIX.length), account: String(it.account ?? ''), value: it.value })
   }
   return out
 }
@@ -88,7 +93,10 @@ export function parseDump(stdout: string): Map<string, string> {
 // newline `echo` adds), URL encoding and hex.
 export function variants(v: string): string[] {
   const b64 = (s: string) => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/=+$/, '')
-  const out = new Set([v, encodeURIComponent(v), toHex(v), toHex(v).toUpperCase(), JSON.stringify(v).slice(1, -1)])
+  const json = JSON.stringify(v).slice(1, -1)
+  // Go's JSON encoder (sops, gh) also escapes &, < and >.
+  const goJson = json.replace(/[&<>]/g, c => '\\u00' + c.charCodeAt(0).toString(16))
+  const out = new Set([v, encodeURIComponent(v), toHex(v), toHex(v).toUpperCase(), json, goJson])
   for (const s of [v, v + '\n']) {
     const b = b64(s)
     out.add(b)
@@ -237,6 +245,30 @@ function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: { cmd: Cmd; 
   return { cmds, subs, bodies }
 }
 
+// Programs that run another program: the one they run is what a rule judges.
+const WRAPPERS = new Set(['env', 'sudo', 'command', 'exec', 'nohup', 'time', 'timeout', 'nice', 'xargs', 'builtin', 'doas'])
+const KEY_PATH_SAFE = new Set(['ls', 'stat', 'test', '[', 'age-keygen', 'chmod', 'mkdir', 'git'])
+
+// Index of the program a command runs: after variable assignments, wrappers,
+// their flags, and the one word that follows a flag (its argument) or is a number.
+function program(words: Cmd): number {
+  let wrapped = false
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) continue
+    if (WRAPPERS.has(base(w))) {
+      wrapped = true
+      continue
+    }
+    if (wrapped && (w.startsWith('-') || /^\d+(\.\d+)?[smhd]?$/.test(w))) continue
+    // `sudo -u root sops`: `root` is the argument of -u, not the program.
+    if (wrapped && i > 0 && /^-[a-zA-Z]$/.test(words[i - 1]!) && i + 1 < words.length && FILE_TOOLS.has(base(words[i + 1]!))) continue
+    return i
+  }
+  return -1
+}
+const FILE_TOOLS = new Set(['kilo-secrets', 'sops', 'age', 'rage'])
+
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
 const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
 
@@ -254,15 +286,26 @@ function cmdReads(words: Cmd, depth: number): boolean {
     if (pre.some(a => /^-[a-z]*i/.test(a))) return true
     if (sub >= 0 && ['export', 'interactive'].includes(args[sub]!)) return true
   }
-  // The file backend: `kilo-secrets get`, `dump` and `restore` print or move values,
-  // `sops` and `age` decrypt the file, and the age key file opens all of it.
-  const ks = words.findIndex(w => base(w) === 'kilo-secrets')
-  if (ks >= 0 && words.slice(ks + 1).some(a => a === 'get' || a === 'dump' || a === 'restore')) return true
-  const sops = words.findIndex(w => base(w) === 'sops')
-  if (sops >= 0 && words.slice(sops + 1).some(a => ['decrypt', '-d', '--decrypt', 'exec-env', 'exec-file', 'edit'].includes(a))) return true
-  const age = words.findIndex(w => base(w) === 'age')
-  if (age >= 0 && words.slice(age + 1).some(a => a === '--decrypt' || /^-[a-zA-Z]*d/.test(a))) return true
-  if (words.some(w => w.includes('sops/age/keys.txt') || w.includes('SOPS_AGE_KEY'))) return true
+  // The file backend. These rules look at the program a command runs, so a
+  // search pattern or a commit message that names a tool is left alone.
+  const at2 = program(words)
+  const prog = at2 < 0 ? '' : base(words[at2]!)
+  const args = at2 < 0 ? [] : words.slice(at2 + 1)
+  const sub = args.find(a => !a.startsWith('-'))
+  // kilo-secrets: only the commands that print no value may run.
+  if (prog === 'kilo-secrets' && sub !== undefined && !['list', 'meta', 'export'].includes(sub)) return true
+  // sops: its default action opens the decrypted file, and a flag can decrypt
+  // in several spellings, so only the commands that never decrypt may run.
+  if (prog === 'sops') {
+    const safe = sub !== undefined && ['encrypt', 'updatekeys', 'filestatus', 'groups'].includes(sub)
+    const info = sub === undefined && args.every(a => ['--version', '-v', '--help', '-h', 'help', 'version'].includes(a))
+    if (!safe && !info) return true
+    if (args.some(a => /^(-d|--decrypt)(=|$)/.test(a))) return true
+  }
+  if ((prog === 'age' || prog === 'rage') && args.some(a => /^--decrypt(=|$)/.test(a) || /^-[a-zA-Z]*d/.test(a))) return true
+  // The age identity file opens every secret. Programs that only look at the
+  // file's name or mode may take its path; masking covers the other routes.
+  if (!KEY_PATH_SAFE.has(prog) && words.some(w => /sops\/age(\/|$)/.test(w))) return true
   for (let i = 0; i < words.length; i++) {
     if (SHELLS.has(base(words[i]!)) || base(words[i]!) === 'eval') {
       const rest = words.slice(i + 1)

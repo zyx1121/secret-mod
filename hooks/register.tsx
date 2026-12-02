@@ -23,11 +23,15 @@ const quote = (s: string) => `"${s.replace(/["\\\n]/g, ' ')}"`
 // the encrypted file that `kilo-secrets` decrypts with this machine's own age
 // key. That file is exported from the keychain, so it is read-only here.
 type Backend = 'keychain' | 'file'
-let backend: Promise<Backend> | undefined
-function where($: any): Promise<Backend> {
-  return (backend ??= $.process
-    .run(['uname', '-s'])
-    .then((r: any) => (String(r.stdout).trim() === 'Darwin' ? 'keychain' : 'file')))
+let backend: Backend | undefined
+// Only a probe that succeeded is kept: a failed one throws, so the caller
+// withholds its result, and the next call probes again.
+async function where($: any): Promise<Backend> {
+  if (backend) return backend
+  const r = await $.process.run(['uname', '-s'])
+  const os = String(r.stdout).trim()
+  if (r.exitCode !== 0 || !os) throw new Error('uname failed')
+  return (backend = os === 'Darwin' ? 'keychain' : 'file')
 }
 
 const READ_ONLY =
@@ -65,10 +69,14 @@ async function readAccount($: any, name: string): Promise<string> {
   return keychainAttr(r.stdout, 'acct')
 }
 
-// The age key decrypts every secret of the file backend, so it is masked like one.
+// An age identity decrypts the whole encrypted file, so it is masked like a
+// secret. sops takes it from SOPS_AGE_KEY or from the key file.
 async function readAgeKeys($: any): Promise<string[]> {
-  const r = await $.process.run(['sh', '-c', 'cat "${SOPS_AGE_KEY_FILE:-$HOME/.config/sops/age/keys.txt}"'], { timeoutMs: 5_000 })
-  return r.exitCode === 0 ? (String(r.stdout).match(/AGE-SECRET-KEY-[A-Z0-9]+/g) ?? []) : []
+  const r = await $.process.run(
+    ['sh', '-c', 'printf "%s\\n" "${SOPS_AGE_KEY:-}"; cat "${SOPS_AGE_KEY_FILE:-$HOME/.config/sops/age/keys.txt}" 2>/dev/null; true'],
+    { timeoutMs: 5_000 },
+  )
+  return String(r.stdout).match(/AGE-SECRET-KEY-[A-Z0-9]+/g) ?? []
 }
 
 // Every kilo/ value with its encodings, for masking other tools' results.
@@ -78,41 +86,48 @@ async function readAgeKeys($: any): Promise<string[]> {
 const KNOWN_TTL = 15_000
 const values = new Map<string, Set<string>>()
 const seen = new Map<string, string>()
+// Age identities, kept apart from `values` so no secret name can replace them.
+const identities = new Set<string>()
 let known: { name: string; values: string[] }[] = []
 let ready = false
 let loadedAt = 0
 let loading: Promise<void> | undefined
 
+function remember(name: string, value: string, account: string): void {
+  const set = values.get(name) ?? new Set<string>()
+  for (const v of [...globalValues(name, value), ...pairValues(name, value, account, MIN_GLOBAL)]) for (const x of variants(v)) set.add(x)
+  values.set(name, set)
+}
+
 async function loadKnown($: any): Promise<void> {
-  const items = await listItems($)
-  // The file backend decrypts once for all values: one read per item is too
-  // slow for the first tool call of a session to wait on.
-  let all: Map<string, string> | undefined
-  if ((await where($)) === 'file') {
-    const keys = await readAgeKeys($)
-    if (keys.length) values.set('age-key', new Set(keys.flatMap(variants)))
-    if (items.some(it => seen.get(it.name) !== it.modified)) {
-      const r = await $.process.run(['kilo-secrets', 'dump'], { timeoutMs: 20_000 })
-      if (r.exitCode !== 0) throw new Error('kilo-secrets dump failed')
-      all = parseDump(r.stdout)
+  const file = (await where($)) === 'file'
+  for (const k of await readAgeKeys($)) for (const x of variants(k)) identities.add(x)
+  // The file backend cannot decrypt without an identity: none found means the
+  // read failed, and a result that held the identity would pass unmasked.
+  if (file && identities.size === 0) throw new Error('no age identity found')
+  if (file) {
+    // One decryption gives the names and the values of the same snapshot. One
+    // read per item is too slow for the first tool call of a session to wait on.
+    const r = await $.process.run(['kilo-secrets', 'dump'], { timeoutMs: 20_000 })
+    if (r.exitCode !== 0) throw new Error('kilo-secrets dump failed')
+    for (const it of parseDump(r.stdout)) remember(it.name, it.value, it.account)
+  } else {
+    for (const it of await listItems($)) {
+      if (seen.get(it.name) === it.modified) continue
+      let value: string | undefined
+      try {
+        value = await readValue($, it.name, 5_000)
+      } catch {
+        value = undefined
+      }
+      if (value === undefined) continue
+      // The account comes from the listing: no extra keychain call on this path.
+      remember(it.name, value, it.account)
+      seen.set(it.name, it.modified)
     }
-  }
-  for (const it of items) {
-    if (seen.get(it.name) === it.modified) continue
-    let value: string | undefined
-    try {
-      value = all ? all.get(it.name) : await readValue($, it.name, 5_000)
-    } catch {
-      value = undefined
-    }
-    if (value === undefined) continue
-    const set = values.get(it.name) ?? new Set<string>()
-    // The account comes from the listing: no extra keychain call on this path.
-    for (const v of [...globalValues(it.name, value), ...pairValues(it.name, value, it.account, MIN_GLOBAL)]) for (const x of variants(v)) set.add(x)
-    values.set(it.name, set)
-    seen.set(it.name, it.modified)
   }
   known = [...values].filter(([, set]) => set.size).map(([name, set]) => ({ name, values: [...set] }))
+  if (identities.size) known.push({ name: 'age-identity', values: [...identities] })
   ready = true
   loadedAt = Date.now()
 }
@@ -123,7 +138,11 @@ function startLoad($: any): Promise<void> {
   const prev = loading ?? Promise.resolve()
   const p: Promise<void> = prev
     .then(() => loadKnown($))
-    .catch(() => {})
+    // A failed refresh may have missed a new value: results are withheld until
+    // a load succeeds again. The masks loaded so far are kept.
+    .catch(() => {
+      ready = false
+    })
     .finally(() => {
       if (loading === p) loading = undefined
     })
@@ -292,7 +311,9 @@ export const register: Register = on => {
       const meta = (await $.store.get(metaKey(it.name))) as SecretMeta | undefined
       const p = envPrefix(it.name)
       const env = [p, ...(it.account ? [`${p}_ACCOUNT`] : [])]
-      if (meta && meta.fields.length > 1) env.push(...meta.fields.map(f => `${p}_${f.toUpperCase()}`))
+      // The file backend lists the field names itself; the keychain one saved them with the form.
+      const fields = it.fields ?? meta?.fields ?? []
+      if (fields.length > 1) env.push(...fields.map(f => `${p}_${f.toUpperCase()}`))
       lines.push(`- ${it.name} (account: ${it.account || '-'}) ${it.comment}\n  env: ${env.join(' ')}`)
     }
     return text(lines.join('\n'))
