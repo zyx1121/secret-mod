@@ -185,6 +185,79 @@ describe('secrets', () => {
     expect(variants('tok&en<long>1')).toContain('tok\\u0026en\\u003clong\\u003e1')
   })
 
+  test('programs that run a command cannot start the file backend', async () => {
+    expect([
+      "git -c alias.x='!sops -d f' x",
+      "git -c core.pager='sops -d f' log",
+      "git rebase -x 'sops -d f' HEAD~1",
+      "git rebase --exec='sops -d f' HEAD~1",
+      "git rebase --exec 'kilo-secrets get demo' HEAD~1",
+      'git bisect run sops -d f',
+      "git submodule foreach 'sops -d f'",
+      "git difftool --extcmd='sops -d' HEAD",
+      "git filter-branch --tree-filter 'sops -d f' HEAD",
+      "GIT_EDITOR='sops -d f' git commit",
+      "GIT_SEQUENCE_EDITOR='kilo-secrets get demo' git rebase -i HEAD~1",
+      'docker run --rm img sops -d f',
+      'docker run -it -v ~/.local/share/kilo-secrets:/s img sops -d /s/kilo.enc.json',
+      'docker exec c kilo-secrets get demo',
+      'podman run img age -d -i k f.age',
+      "docker exec c sh -c 'sops -d f'",
+      "git config alias.x '!sops -d f'",
+      "git -C repo rebase -x'sops -d f' HEAD~1",
+      "git -c alias.k='!security find-generic-password -s kilo/demo -w' k",
+      "env GIT_PAGER='kilo-secrets dump' git log",
+      "V='!sops -d f' git --config-env=alias.x=V x",
+      'docker run --entrypoint sops img -d f',
+      'docker run --entrypoint=kilo-secrets img dump',
+      // A git subcommand named after an Object.prototype key must not throw.
+      'git constructor; sops -d f',
+      'git toString && kilo-secrets get demo',
+      // git appends the words after a `!` alias to it.
+      "git -c 'alias.x=!sops' x -d f",
+      "git -c alias.X='!kilo-secrets' x get demo",
+      "V='!sops' git --config-env=alias.x=V x -d f",
+      "V='!sops' git --config-env alias.x=V x --decrypt f",
+      // The container command is judged as a command, flags and all.
+      'docker run img env -i sops -d f',
+      'docker run --rm -e A=1 -v /a:/b img env -i sops -d f',
+      'docker run --unknown-flag img sops -d f',
+      'docker exec -it c env -i kilo-secrets get demo',
+      'docker run --entrypoint sh img -c "sops -d f"',
+      // foreach keeps the flags of the command it runs.
+      'git submodule foreach age -d -i k f',
+      'git submodule foreach --quiet age -d -i k f',
+      'git submodule --quiet foreach --recursive age -d -i k f',
+      // git accepts an unambiguous prefix of a long option.
+      "git rebase --exe='sops -d f' HEAD~1",
+      "git rebase --exe 'sops -d f' HEAD~1",
+      "git difftool --extc='sops -d' HEAD",
+    ].filter(c => !readsKeychain(c))).toEqual([])
+    expect([
+      'git commit -m "sops -d is blocked"',
+      'git log -x',
+      'git cherry-pick -x abc123',
+      'git bisect run make test',
+      "git -c user.name='A B' commit -m x",
+      "git rebase -x 'bun test' HEAD~2",
+      'docker run --name age -d nginx',
+      'docker run --rm img sops --version',
+      'docker logs sops',
+      'docker ps',
+      'git config user.name "A B"',
+      'git -C repo status',
+      'git constructor',
+      "git -c alias.st='!git status' st -sb",
+      "git -c alias.x='!sops' y -d f",
+      'docker run --rm alpine grep sops README.md',
+      'docker run -it --name age -e K=sops img echo hi',
+      'docker exec c git log --grep sops',
+      'docker run --dns-search example.org alpine grep sops README.md',
+      'git submodule foreach --recursive git status -sb',
+      "git rebase --exe 'bun test' HEAD~2",
+    ].filter(c => readsKeychain(c))).toEqual([])
+  })
+
   test('commands that read the file backend are caught', async () => {
     for (const c of [
       'kilo-secrets get kilo/demo',
