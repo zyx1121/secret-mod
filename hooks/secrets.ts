@@ -271,6 +271,68 @@ function program(words: Cmd): number {
   return -1
 }
 const FILE_TOOLS = new Set(['kilo-secrets', 'sops', 'age', 'rage'])
+const CONTAINERS = new Set(['docker', 'podman'])
+
+// Options whose value git runs as a command.
+const GIT_CMD_OPTS: Record<string, string[]> = {
+  rebase: ['-x', '--exec'],
+  difftool: ['-x', '--extcmd'],
+  'filter-branch': ['--tree-filter', '--index-filter', '--msg-filter', '--env-filter', '--commit-filter', '--parent-filter', '--tag-name-filter'],
+}
+const GIT_ANY_OPTS = ['--upload-pack', '--receive-pack']
+// Global options of git that take the next word as their value.
+const GIT_GLOBAL_ARGS = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--config-env'])
+
+// git is a reader, but it also runs commands it is handed: editors and pagers
+// from the environment, `-c` values (an alias with `!`, core.pager), values
+// written by `git config`, `rebase --exec`, `difftool --extcmd`, the filters of
+// filter-branch, `bisect run` and `submodule foreach`. Each of these is
+// returned so the caller judges it as a command.
+function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
+  const scripts: string[] = []
+  const tails: Cmd[] = []
+  const value = (v: string) => v.replace(/^!/, '')
+  for (const w of words.slice(0, at)) {
+    const m = w.match(/^[A-Za-z_][A-Za-z0-9_]*=([^]*)$/)
+    if (m) scripts.push(value(m[1]!))
+  }
+  let sub = ''
+  let subAt = -1
+  for (let i = at + 1; i < words.length; i++) {
+    const w = words[i]!
+    if (w === '-c' && i + 1 < words.length) {
+      const kv = words[i + 1]!
+      scripts.push(value(kv.slice(kv.indexOf('=') + 1)))
+    }
+    if (GIT_GLOBAL_ARGS.has(w)) {
+      i++
+      continue
+    }
+    if (!w.startsWith('-')) {
+      sub = w
+      subAt = i
+      break
+    }
+  }
+  if (subAt < 0) return { scripts, tails }
+  const rest = words.slice(subAt + 1)
+  const opts = [...(GIT_CMD_OPTS[sub] ?? []), ...GIT_ANY_OPTS]
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i]!
+    if (opts.includes(w) && i + 1 < rest.length) scripts.push(rest[i + 1]!)
+    const eq = w.indexOf('=')
+    if (eq > 0 && opts.includes(w.slice(0, eq))) scripts.push(w.slice(eq + 1))
+    // A short option takes its value attached too: `-x'sops -d f'`.
+    for (const o of opts) if (/^-[a-z]$/.test(o) && w.startsWith(o) && w.length > 2) scripts.push(w.slice(2))
+  }
+  if (sub === 'config') for (const w of rest) if (!w.startsWith('-')) scripts.push(value(w))
+  if (sub === 'bisect' && rest[0] === 'run') tails.push(rest.slice(1))
+  if (sub === 'submodule') {
+    const k = rest.indexOf('foreach')
+    if (k >= 0) tails.push(rest.slice(k + 1).filter(w => !w.startsWith('-')))
+  }
+  return { scripts, tails }
+}
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
 const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
@@ -295,11 +357,25 @@ function cmdReads(words: Cmd, depth: number): boolean {
   // or describe (`rg sops`, `git grep sops`) are left alone.
   const at2 = program(words)
   const prog = at2 < 0 ? '' : base(words[at2]!)
-  if (!READERS.has(prog)) {
-    for (let i = 0; i < words.length; i++) {
-      const tool = base(words[i]!)
+  if (prog === 'git') {
+    const { scripts, tails } = gitRuns(words, at2)
+    if (depth <= 4 && (scripts.some(s => readsKeychain(s, depth + 1)) || tails.some(t => cmdReads(t, depth + 1)))) return true
+  }
+  // A container runs the command after the image like any wrapper. The word
+  // after an option is its value (`--name age`), not a program.
+  const container = CONTAINERS.has(prog) && words.slice(at2 + 1).some(w => ['run', 'exec', 'create'].includes(w))
+  // `--entrypoint` names the program itself.
+  const scan = container
+    ? words.map((w, i) => {
+        if (w.startsWith('--entrypoint=')) return w.slice('--entrypoint='.length)
+        return i > at2 + 1 && /^-[^=]*$/.test(words[i - 1]!) && words[i - 1] !== '--entrypoint' ? '' : w
+      })
+    : words
+  if (container || !READERS.has(prog)) {
+    for (let i = 0; i < scan.length; i++) {
+      const tool = base(scan[i]!)
       if (!FILE_TOOLS.has(tool)) continue
-      const args = words.slice(i + 1)
+      const args = scan.slice(i + 1)
       const sub = args.find(a => !a.startsWith('-'))
       // kilo-secrets: only the commands that print no value may run.
       if (tool === 'kilo-secrets' && sub !== undefined && !['list', 'meta', 'export'].includes(sub)) return true
