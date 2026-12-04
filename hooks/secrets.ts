@@ -335,11 +335,16 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
   if (run !== undefined) scripts.push([run, ...rest.map(w => `'${w.replace(/'/g, `'\\''`)}'`)].join(' '))
   // An own property only: `git constructor` must not reach Object.prototype.
   const opts = [...(Object.hasOwn(GIT_CMD_OPTS, sub) ? GIT_CMD_OPTS[sub]! : []), ...GIT_ANY_OPTS]
+  // git accepts any unambiguous prefix of a long option (`--exe` for `--exec`),
+  // so a prefix of at least 2 letters counts as the option. A wrong match only
+  // denies, which is the safe side.
+  const isOpt = (o: string) =>
+    opts.includes(o) || (/^--[^-=][^=]+$/.test(o) && opts.some(x => x.startsWith('--') && x.startsWith(o)))
   for (let i = 0; i < rest.length; i++) {
     const w = rest[i]!
-    if (opts.includes(w) && i + 1 < rest.length) scripts.push(rest[i + 1]!)
+    if (isOpt(w) && i + 1 < rest.length) scripts.push(rest[i + 1]!)
     const eq = w.indexOf('=')
-    if (eq > 0 && opts.includes(w.slice(0, eq))) scripts.push(w.slice(eq + 1))
+    if (eq > 0 && isOpt(w.slice(0, eq))) scripts.push(w.slice(eq + 1))
     // A short option takes its value attached too: `-x'sops -d f'`.
     for (const o of opts) if (/^-[a-z]$/.test(o) && w.startsWith(o) && w.length > 2) scripts.push(w.slice(2))
   }
@@ -347,7 +352,10 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
   if (sub === 'bisect' && rest[0] === 'run') tails.push(rest.slice(1))
   if (sub === 'submodule') {
     const k = rest.indexOf('foreach')
-    if (k >= 0) tails.push(rest.slice(k + 1).filter(w => !w.startsWith('-')))
+    // Skip only foreach's own options; the command keeps its flags.
+    let j = k + 1
+    while (k >= 0 && ['--recursive', '--quiet', '-q', '--'].includes(rest[j]!)) j++
+    if (k >= 0) tails.push(rest.slice(j))
   }
   return { scripts, tails }
 }

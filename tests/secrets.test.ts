@@ -224,6 +224,14 @@ describe('secrets', () => {
       'docker run --unknown-flag img sops -d f',
       'docker exec -it c env -i kilo-secrets get demo',
       'docker run --entrypoint sh img -c "sops -d f"',
+      // foreach keeps the flags of the command it runs.
+      'git submodule foreach age -d -i k f',
+      'git submodule foreach --quiet age -d -i k f',
+      'git submodule --quiet foreach --recursive age -d -i k f',
+      // git accepts an unambiguous prefix of a long option.
+      "git rebase --exe='sops -d f' HEAD~1",
+      "git rebase --exe 'sops -d f' HEAD~1",
+      "git difftool --extc='sops -d' HEAD",
     ].filter(c => !readsKeychain(c))).toEqual([])
     expect([
       'git commit -m "sops -d is blocked"',
@@ -245,6 +253,8 @@ describe('secrets', () => {
       'docker run -it --name age -e K=sops img echo hi',
       'docker exec c git log --grep sops',
       'docker run --dns-search example.org alpine grep sops README.md',
+      'git submodule foreach --recursive git status -sb',
+      "git rebase --exe 'bun test' HEAD~2",
     ].filter(c => readsKeychain(c))).toEqual([])
   })
 
