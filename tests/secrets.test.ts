@@ -210,6 +210,20 @@ describe('secrets', () => {
       "V='!sops -d f' git --config-env=alias.x=V x",
       'docker run --entrypoint sops img -d f',
       'docker run --entrypoint=kilo-secrets img dump',
+      // A git subcommand named after an Object.prototype key must not throw.
+      'git constructor; sops -d f',
+      'git toString && kilo-secrets get demo',
+      // git appends the words after a `!` alias to it.
+      "git -c 'alias.x=!sops' x -d f",
+      "git -c alias.X='!kilo-secrets' x get demo",
+      "V='!sops' git --config-env=alias.x=V x -d f",
+      "V='!sops' git --config-env alias.x=V x --decrypt f",
+      // The container command is judged as a command, flags and all.
+      'docker run img env -i sops -d f',
+      'docker run --rm -e A=1 -v /a:/b img env -i sops -d f',
+      'docker run --unknown-flag img sops -d f',
+      'docker exec -it c env -i kilo-secrets get demo',
+      'docker run --entrypoint sh img -c "sops -d f"',
     ].filter(c => !readsKeychain(c))).toEqual([])
     expect([
       'git commit -m "sops -d is blocked"',
@@ -224,6 +238,13 @@ describe('secrets', () => {
       'docker ps',
       'git config user.name "A B"',
       'git -C repo status',
+      'git constructor',
+      "git -c alias.st='!git status' st -sb",
+      "git -c alias.x='!sops' y -d f",
+      'docker run --rm alpine grep sops README.md',
+      'docker run -it --name age -e K=sops img echo hi',
+      'docker exec c git log --grep sops',
+      'docker run --dns-search example.org alpine grep sops README.md',
     ].filter(c => readsKeychain(c))).toEqual([])
   })
 

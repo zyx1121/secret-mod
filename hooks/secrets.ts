@@ -292,9 +292,19 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
   const scripts: string[] = []
   const tails: Cmd[] = []
   const value = (v: string) => v.replace(/^!/, '')
+  const env = new Map<string, string>()
   for (const w of words.slice(0, at)) {
-    const m = w.match(/^[A-Za-z_][A-Za-z0-9_]*=([^]*)$/)
-    if (m) scripts.push(value(m[1]!))
+    const m = w.match(/^([A-Za-z_][A-Za-z0-9_]*)=([^]*)$/)
+    if (m) {
+      env.set(m[1]!, m[2]!)
+      scripts.push(value(m[2]!))
+    }
+  }
+  // Shell aliases (`alias.x=!…`) set on this line, by lower-case name.
+  const aliases = new Map<string, string>()
+  const alias = (kv: string, val: string) => {
+    const m = kv.match(/^alias\.([^=]+)=/i)
+    if (m && val.startsWith('!')) aliases.set(m[1]!.toLowerCase(), val.slice(1))
   }
   let sub = ''
   let subAt = -1
@@ -302,8 +312,12 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
     const w = words[i]!
     if (w === '-c' && i + 1 < words.length) {
       const kv = words[i + 1]!
-      scripts.push(value(kv.slice(kv.indexOf('=') + 1)))
+      const val = kv.slice(kv.indexOf('=') + 1)
+      scripts.push(value(val))
+      alias(kv, val)
     }
+    const ce = w === '--config-env' ? words[i + 1] : w.startsWith('--config-env=') ? w.slice('--config-env='.length) : undefined
+    if (ce !== undefined) alias(ce, env.get(ce.slice(ce.indexOf('=') + 1)) ?? '')
     if (GIT_GLOBAL_ARGS.has(w)) {
       i++
       continue
@@ -316,7 +330,11 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
   }
   if (subAt < 0) return { scripts, tails }
   const rest = words.slice(subAt + 1)
-  const opts = [...(GIT_CMD_OPTS[sub] ?? []), ...GIT_ANY_OPTS]
+  // git appends the words after a shell alias to its value and runs the result.
+  const run = aliases.get(sub.toLowerCase())
+  if (run !== undefined) scripts.push([run, ...rest.map(w => `'${w.replace(/'/g, `'\\''`)}'`)].join(' '))
+  // An own property only: `git constructor` must not reach Object.prototype.
+  const opts = [...(Object.hasOwn(GIT_CMD_OPTS, sub) ? GIT_CMD_OPTS[sub]! : []), ...GIT_ANY_OPTS]
   for (let i = 0; i < rest.length; i++) {
     const w = rest[i]!
     if (opts.includes(w) && i + 1 < rest.length) scripts.push(rest[i + 1]!)
@@ -332,6 +350,39 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
     if (k >= 0) tails.push(rest.slice(k + 1).filter(w => !w.startsWith('-')))
   }
   return { scripts, tails }
+}
+
+// Options of `docker run/exec/create` that take the next word as their value
+// (unless written `--opt=value`); other options take none. An option missing
+// here makes its value read as the image, so the real image reads as the
+// program and every word after it is still scanned: nothing is lost.
+const CONTAINER_ARGS = new Set([
+  '--name', '--volume', '--env', '--env-file', '--publish', '--workdir', '--user', '--network', '--net',
+  '--mount', '--entrypoint', '--hostname', '--label', '--label-file', '--platform', '--cpus', '--memory',
+  '--add-host', '--device', '--cap-add', '--cap-drop', '--pull', '--restart', '--log-driver', '--log-opt',
+  '--security-opt', '--tmpfs', '--ulimit', '--gpus', '--shm-size', '--ipc', '--pid', '--dns', '--link',
+  '--expose', '--volumes-from', '--cidfile', '--runtime', '--stop-signal', '--stop-timeout', '--detach-keys',
+  '--userns', '--group-add', '--attach', '--cpu-shares', '--cgroupns', '--uts', '--isolation', '--domainname',
+  '--dns-search', '--dns-option', '--sysctl', '--storage-opt', '--health-cmd', '--health-interval', '--ip', '--mac-address',
+])
+// A short option, alone or last in a group (`-v x`, `-itv x`), whose value follows.
+const SHORT_ARG = /^-[a-zA-Z]*[evpwuhlmac]$/
+
+// The command a container runs, from `docker run|exec|create … <image> cmd…`,
+// with `--entrypoint` in front. Undefined when the line starts no container.
+function containerCmd(words: Cmd, at: number): Cmd | undefined {
+  const sub = words.findIndex((w, i) => i > at && ['run', 'exec', 'create'].includes(w))
+  if (sub < 0) return undefined
+  let entry: string | undefined
+  for (let i = sub + 1; i < words.length; i++) {
+    const w = words[i]!
+    if (w === '--') continue
+    if (!w.startsWith('-')) return [...(entry ? [entry] : []), ...words.slice(i + 1)]
+    if (w.startsWith('--entrypoint=')) entry = w.slice('--entrypoint='.length)
+    else if (w === '--entrypoint') entry = words[i + 1]
+    if (CONTAINER_ARGS.has(w) || SHORT_ARG.test(w)) i++
+  }
+  return entry ? [entry] : []
 }
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
@@ -361,21 +412,17 @@ function cmdReads(words: Cmd, depth: number): boolean {
     const { scripts, tails } = gitRuns(words, at2)
     if (depth <= 4 && (scripts.some(s => readsKeychain(s, depth + 1)) || tails.some(t => cmdReads(t, depth + 1)))) return true
   }
-  // A container runs the command after the image like any wrapper. The word
-  // after an option is its value (`--name age`), not a program.
-  const container = CONTAINERS.has(prog) && words.slice(at2 + 1).some(w => ['run', 'exec', 'create'].includes(w))
-  // `--entrypoint` names the program itself.
-  const scan = container
-    ? words.map((w, i) => {
-        if (w.startsWith('--entrypoint=')) return w.slice('--entrypoint='.length)
-        return i > at2 + 1 && /^-[^=]*$/.test(words[i - 1]!) && words[i - 1] !== '--entrypoint' ? '' : w
-      })
-    : words
-  if (container || !READERS.has(prog)) {
-    for (let i = 0; i < scan.length; i++) {
-      const tool = base(scan[i]!)
+  // A container runs the command after the image (or the container of `exec`)
+  // like any wrapper, so that command is judged on its own.
+  if (CONTAINERS.has(prog) && depth <= 4) {
+    const c = containerCmd(words, at2)
+    if (c && c.length > 0 && cmdReads(c, depth + 1)) return true
+  }
+  if (!READERS.has(prog)) {
+    for (let i = 0; i < words.length; i++) {
+      const tool = base(words[i]!)
       if (!FILE_TOOLS.has(tool)) continue
-      const args = scan.slice(i + 1)
+      const args = words.slice(i + 1)
       const sub = args.find(a => !a.startsWith('-'))
       // kilo-secrets: only the commands that print no value may run.
       if (tool === 'kilo-secrets' && sub !== undefined && !['list', 'meta', 'export'].includes(sub)) return true
