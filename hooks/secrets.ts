@@ -271,6 +271,127 @@ function program(words: Cmd): number {
   return -1
 }
 const FILE_TOOLS = new Set(['kilo-secrets', 'sops', 'age', 'rage'])
+const CONTAINERS = new Set(['docker', 'podman'])
+
+// Options whose value git runs as a command.
+const GIT_CMD_OPTS: Record<string, string[]> = {
+  rebase: ['-x', '--exec'],
+  difftool: ['-x', '--extcmd'],
+  'filter-branch': ['--tree-filter', '--index-filter', '--msg-filter', '--env-filter', '--commit-filter', '--parent-filter', '--tag-name-filter'],
+}
+const GIT_ANY_OPTS = ['--upload-pack', '--receive-pack']
+// Global options of git that take the next word as their value.
+const GIT_GLOBAL_ARGS = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--config-env'])
+
+// git is a reader, but it also runs commands it is handed: editors and pagers
+// from the environment, `-c` values (an alias with `!`, core.pager), values
+// written by `git config`, `rebase --exec`, `difftool --extcmd`, the filters of
+// filter-branch, `bisect run` and `submodule foreach`. Each of these is
+// returned so the caller judges it as a command.
+function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
+  const scripts: string[] = []
+  const tails: Cmd[] = []
+  const value = (v: string) => v.replace(/^!/, '')
+  const env = new Map<string, string>()
+  for (const w of words.slice(0, at)) {
+    const m = w.match(/^([A-Za-z_][A-Za-z0-9_]*)=([^]*)$/)
+    if (m) {
+      env.set(m[1]!, m[2]!)
+      scripts.push(value(m[2]!))
+    }
+  }
+  // Shell aliases (`alias.x=!…`) set on this line, by lower-case name.
+  const aliases = new Map<string, string>()
+  const alias = (kv: string, val: string) => {
+    const m = kv.match(/^alias\.([^=]+)=/i)
+    if (m && val.startsWith('!')) aliases.set(m[1]!.toLowerCase(), val.slice(1))
+  }
+  let sub = ''
+  let subAt = -1
+  for (let i = at + 1; i < words.length; i++) {
+    const w = words[i]!
+    if (w === '-c' && i + 1 < words.length) {
+      const kv = words[i + 1]!
+      const val = kv.slice(kv.indexOf('=') + 1)
+      scripts.push(value(val))
+      alias(kv, val)
+    }
+    const ce = w === '--config-env' ? words[i + 1] : w.startsWith('--config-env=') ? w.slice('--config-env='.length) : undefined
+    if (ce !== undefined) alias(ce, env.get(ce.slice(ce.indexOf('=') + 1)) ?? '')
+    if (GIT_GLOBAL_ARGS.has(w)) {
+      i++
+      continue
+    }
+    if (!w.startsWith('-')) {
+      sub = w
+      subAt = i
+      break
+    }
+  }
+  if (subAt < 0) return { scripts, tails }
+  const rest = words.slice(subAt + 1)
+  // git appends the words after a shell alias to its value and runs the result.
+  const run = aliases.get(sub.toLowerCase())
+  if (run !== undefined) scripts.push([run, ...rest.map(w => `'${w.replace(/'/g, `'\\''`)}'`)].join(' '))
+  // An own property only: `git constructor` must not reach Object.prototype.
+  const opts = [...(Object.hasOwn(GIT_CMD_OPTS, sub) ? GIT_CMD_OPTS[sub]! : []), ...GIT_ANY_OPTS]
+  // git accepts any unambiguous prefix of a long option (`--exe` for `--exec`),
+  // so a prefix of at least 2 letters counts as the option. A wrong match only
+  // denies, which is the safe side.
+  const isOpt = (o: string) =>
+    opts.includes(o) || (/^--[^-=][^=]+$/.test(o) && opts.some(x => x.startsWith('--') && x.startsWith(o)))
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i]!
+    if (isOpt(w) && i + 1 < rest.length) scripts.push(rest[i + 1]!)
+    const eq = w.indexOf('=')
+    if (eq > 0 && isOpt(w.slice(0, eq))) scripts.push(w.slice(eq + 1))
+    // A short option takes its value attached too: `-x'sops -d f'`.
+    for (const o of opts) if (/^-[a-z]$/.test(o) && w.startsWith(o) && w.length > 2) scripts.push(w.slice(2))
+  }
+  if (sub === 'config') for (const w of rest) if (!w.startsWith('-')) scripts.push(value(w))
+  if (sub === 'bisect' && rest[0] === 'run') tails.push(rest.slice(1))
+  if (sub === 'submodule') {
+    const k = rest.indexOf('foreach')
+    // Skip only foreach's own options; the command keeps its flags.
+    let j = k + 1
+    while (k >= 0 && ['--recursive', '--quiet', '-q', '--'].includes(rest[j]!)) j++
+    if (k >= 0) tails.push(rest.slice(j))
+  }
+  return { scripts, tails }
+}
+
+// Options of `docker run/exec/create` that take the next word as their value
+// (unless written `--opt=value`); other options take none. An option missing
+// here makes its value read as the image, so the real image reads as the
+// program and every word after it is still scanned: nothing is lost.
+const CONTAINER_ARGS = new Set([
+  '--name', '--volume', '--env', '--env-file', '--publish', '--workdir', '--user', '--network', '--net',
+  '--mount', '--entrypoint', '--hostname', '--label', '--label-file', '--platform', '--cpus', '--memory',
+  '--add-host', '--device', '--cap-add', '--cap-drop', '--pull', '--restart', '--log-driver', '--log-opt',
+  '--security-opt', '--tmpfs', '--ulimit', '--gpus', '--shm-size', '--ipc', '--pid', '--dns', '--link',
+  '--expose', '--volumes-from', '--cidfile', '--runtime', '--stop-signal', '--stop-timeout', '--detach-keys',
+  '--userns', '--group-add', '--attach', '--cpu-shares', '--cgroupns', '--uts', '--isolation', '--domainname',
+  '--dns-search', '--dns-option', '--sysctl', '--storage-opt', '--health-cmd', '--health-interval', '--ip', '--mac-address',
+])
+// A short option, alone or last in a group (`-v x`, `-itv x`), whose value follows.
+const SHORT_ARG = /^-[a-zA-Z]*[evpwuhlmac]$/
+
+// The command a container runs, from `docker run|exec|create … <image> cmd…`,
+// with `--entrypoint` in front. Undefined when the line starts no container.
+function containerCmd(words: Cmd, at: number): Cmd | undefined {
+  const sub = words.findIndex((w, i) => i > at && ['run', 'exec', 'create'].includes(w))
+  if (sub < 0) return undefined
+  let entry: string | undefined
+  for (let i = sub + 1; i < words.length; i++) {
+    const w = words[i]!
+    if (w === '--') continue
+    if (!w.startsWith('-')) return [...(entry ? [entry] : []), ...words.slice(i + 1)]
+    if (w.startsWith('--entrypoint=')) entry = w.slice('--entrypoint='.length)
+    else if (w === '--entrypoint') entry = words[i + 1]
+    if (CONTAINER_ARGS.has(w) || SHORT_ARG.test(w)) i++
+  }
+  return entry ? [entry] : []
+}
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
 const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
@@ -295,6 +416,16 @@ function cmdReads(words: Cmd, depth: number): boolean {
   // or describe (`rg sops`, `git grep sops`) are left alone.
   const at2 = program(words)
   const prog = at2 < 0 ? '' : base(words[at2]!)
+  if (prog === 'git') {
+    const { scripts, tails } = gitRuns(words, at2)
+    if (depth <= 4 && (scripts.some(s => readsKeychain(s, depth + 1)) || tails.some(t => cmdReads(t, depth + 1)))) return true
+  }
+  // A container runs the command after the image (or the container of `exec`)
+  // like any wrapper, so that command is judged on its own.
+  if (CONTAINERS.has(prog) && depth <= 4) {
+    const c = containerCmd(words, at2)
+    if (c && c.length > 0 && cmdReads(c, depth + 1)) return true
+  }
   if (!READERS.has(prog)) {
     for (let i = 0; i < words.length; i++) {
       const tool = base(words[i]!)
