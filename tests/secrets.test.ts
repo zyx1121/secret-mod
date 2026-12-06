@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, toHex, variants } from '../hooks/secrets'
+import { envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, toHex, variants, writesFile } from '../hooks/secrets'
 
 describe('secrets', () => {
   test('names map to env vars', async () => {
@@ -158,6 +158,13 @@ describe('secrets', () => {
     expect(parseDump(out)).toEqual([{ name: 'demo', account: 'me', value: 's3cret-value' }])
   })
 
+  test('a line that writes the file is known, so the masks are read again', async () => {
+    for (const c of ['kilo-secrets set demo', 'curl -s https://x | kilo-secrets set demo --raw', 'kilo-"secrets" sync', 'cd /tmp && ~/.local/bin/kilo-secrets sync'])
+      expect(writesFile(c)).toBe(true)
+    for (const c of ['kilo-secrets list', 'kilo-secrets meta', 'git commit -m "kilo-secrets set is allowed"', 'echo set sync'])
+      expect(writesFile(c)).toBe(false)
+  })
+
   test('a broken backend reply throws instead of reading as an empty store', async () => {
     const bad = (f: () => unknown) => {
       let threw = false
@@ -269,6 +276,18 @@ describe('secrets', () => {
       'script -qec "PYTHONINSPECT=1 kilo-secrets sync" /dev/null',
       'env SOPS_AGE_RECIPIENTS=age1x kilo-secrets set demo',
       'timeout 5 kilo-secrets sync',
+      'PYTHONINSPECT=1 script -qec "kilo-secrets sync" /dev/null',
+      'env PYTHONINSPECT=1 script -qec "kilo-secrets sync" /dev/null',
+      'GIT_SSH_COMMAND="x" bash -c "kilo-secrets sync"',
+      'GIT_SSH_COMMAND="x" sh <<EOF\nkilo-secrets sync\nEOF',
+      'bash -c "kilo-secrets sync"',
+      'export PYTHONINSPECT=1; printf x | script -qec "kilo-secrets sync" /dev/null',
+      '(export GIT_SSH_COMMAND=x; kilo-secrets sync)',
+      'docker run -e GIT_SSH_COMMAND=x img kilo-secrets sync',
+      'export GIT_SSH_COMMAND="x"; kilo-secrets sync',
+      'export PYTHONINSPECT=1; kilo-secrets sync',
+      'declare -x SOPS_AGE_RECIPIENTS=age1x; kilo-secrets set demo',
+      'export PATH=/tmp/x:$PATH && kilo-secrets sync',
       'kilo-secrets set demo --comment "$(kilo-secrets get kilo/other)"',
       'kilo-secrets sync; kilo-secrets get kilo/demo',
       '~/.local/bin/kilo-secrets get demo account',
@@ -316,6 +335,8 @@ describe('secrets', () => {
       'kilo-secrets set kilo/demo --account me < /dev/null',
       '~/.local/share/kilo-secrets/bin/kilo-secrets set demo --raw',
       'curl -s https://api.example.com/token | kilo-secrets set demo',
+      'TOKEN=$(curl -s https://api.example.com/token); printf %s "$TOKEN" | kilo-secrets set demo',
+      'cat "$HOME/token" | kilo-secrets set demo --comment "from ${XDG_RUNTIME_DIR}"',
       'kilo-secrets',
       'sops updatekeys kilo.enc.json',
       'sops encrypt --in-place new.json',
