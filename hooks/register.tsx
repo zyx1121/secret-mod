@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { SecretMeta, SecretRequest } from '../types'
-import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseDump, parseItems, parseMeta, PREFIX, readsKeychain, toHex, variants } from './secrets'
+import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseDump, parseItems, parseMeta, PREFIX, readsKeychain, toHex, variants, writesFile } from './secrets'
 
 // Values never leave this module: the model gets names, env var names and
 // masked output only.
@@ -21,7 +21,9 @@ const quote = (s: string) => `"${s.replace(/["\\\n]/g, ' ')}"`
 
 // Where the secrets live. On macOS: the login keychain. On any other system:
 // the encrypted file that `kilo-secrets` decrypts with this machine's own age
-// key. That file is exported from the keychain, so it is read-only here.
+// key. That file is the source every machine shares: `kilo-secrets set` writes
+// a secret into it and pushes it. The form stays on macOS: no client of a
+// session on such a machine can type into it.
 type Backend = 'keychain' | 'file'
 let backend: Backend | undefined
 // Only a probe that succeeded is kept: a failed one throws, so the caller
@@ -34,9 +36,13 @@ async function where($: any): Promise<Backend> {
   return (backend = os === 'Darwin' ? 'keychain' : 'file')
 }
 
-const READ_ONLY =
-  'secret-mod: on this machine the secrets come from the encrypted file that the Mac exports, so they are read-only here. ' +
-  'Add, change or delete the secret on the Mac (workbench); it arrives here within a few minutes.'
+const NO_FORM =
+  'secret-mod: there is no form on this machine. A value that a command produces (a token an API returns) goes in with ' +
+  '`<command> | kilo-secrets set <name> --account <account> --comment "<what it is>"` through the run tool; it must not pass through the conversation. ' +
+  'A value Loki has to type is saved on the Mac (workbench) and arrives here within a few minutes.'
+const NO_DELETE =
+  'secret-mod: nothing on this machine removes a secret from the encrypted file. Delete it on the Mac (workbench). ' +
+  'To change a value, store it again under the same name.'
 
 // Neither listing prints a value: `security dump-keychain` without -d gives
 // attributes only, and `kilo-secrets meta` gives name, account and comment.
@@ -223,7 +229,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'ask',
       description:
-        'Ask Loki to type a credential into a form. The value is saved to the macOS login keychain as kilo/<name>; you never see it. Works on macOS only: elsewhere the secrets are read-only. Returns at once: a message arrives when Loki saves or cancels, so end your turn after calling. Then use the run tool with the name.',
+        'Ask Loki to type a credential into a form. The value is saved to the macOS login keychain as kilo/<name>; you never see it. Works on macOS only: elsewhere a command stores a value with `kilo-secrets set` through the run tool. Returns at once: a message arrives when Loki saves or cancels, so end your turn after calling. Then use the run tool with the name.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -274,7 +280,7 @@ export const register: Register = on => {
   on('tool.call', { tool: 'mcp__secret-mod__ask' }, async ($, e: any) => {
     const name = String(e.name ?? '').replace(/^kilo\//, '')
     if (!NAME.test(name)) return fail('name must be lowercase letters, digits and hyphens.')
-    if ((await where($)) === 'file') return fail(READ_ONLY)
+    if ((await where($)) === 'file') return fail(NO_FORM)
     const fields: string[] = Array.isArray(e.fields) && e.fields.length ? e.fields.map(String) : ['password']
     if (!fields.every(f => FIELD.test(f)) || new Set(fields).size !== fields.length)
       return fail('fields must be unique lowercase names like "password" or "api_key".')
@@ -298,7 +304,7 @@ export const register: Register = on => {
   on('tool.call', { tool: 'mcp__secret-mod__delete' }, async ($: any, e: any) => {
     const name = String(e.name ?? '').replace(/^kilo\//, '')
     if (!NAME.test(name)) return fail('name must be lowercase letters, digits and hyphens.')
-    if ((await where($)) === 'file') return fail(READ_ONLY)
+    if ((await where($)) === 'file') return fail(NO_DELETE)
     if ((await readValue($, name)) === undefined) return fail(`No keychain item ${PREFIX}${name}.`)
     let answer = 'Keep'
     try {
@@ -333,6 +339,8 @@ export const register: Register = on => {
     if (e.tool === 'Bash' && typeof e.command === 'string' && readsKeychain(e.command)) return { deny: DENY }
     const r: any = await next(e)
     if (!r || r.deny !== undefined) return r
+    // The command may have stored a value: it is masked from this result on.
+    if (e.tool === 'Bash' && typeof e.command === 'string' && writesFile(e.command)) await startLoad($)
     if (!(await ensureKnown($))) return { deny: UNCHECKED }
     const text = typeof r.text === 'string' ? r.text : JSON.stringify(r.result ?? '')
     const maskedText = mask(text, known)
@@ -372,6 +380,7 @@ export const register: Register = on => {
     }
     const clip = (s: string) => (s.length > MAX_OUTPUT ? `${s.slice(0, MAX_OUTPUT)}\n[cut ${s.length - MAX_OUTPUT} chars]` : s)
     // Mask the streams alone, so a short value cannot eat the exit line.
+    if (writesFile(String(e.command))) await startLoad($)
     if (!(await ensureKnown($))) return fail(UNCHECKED)
     const all = [...masks, ...known]
     const stdout = mask(r.stdout, all)

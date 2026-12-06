@@ -433,7 +433,13 @@ function cmdReads(words: Cmd, depth: number): boolean {
       const args = words.slice(i + 1)
       const sub = args.find(a => !a.startsWith('-'))
       // kilo-secrets: only the commands that print no value may run.
-      if (tool === 'kilo-secrets' && sub !== undefined && !['list', 'meta', 'export'].includes(sub)) return true
+      if (tool === 'kilo-secrets' && sub !== undefined && !['list', 'meta', 'export', 'set', 'sync'].includes(sub)) return true
+      // set and sync run git and sops, which take commands and keys from their
+      // environment. kilo-secrets trims it; here the line itself must give them
+      // nothing: the program is the first word of a command of the line itself,
+      // with no assignment in front, no wrapper around it, and no shell, heredoc
+      // or substitution that runs it one level down with an environment set above.
+      if (tool === 'kilo-secrets' && (sub === 'set' || sub === 'sync') && (i !== 0 || depth > 0)) return true
       // sops: its default action opens the decrypted file, and a flag can
       // decrypt in several spellings, so only the commands that never decrypt may run.
       if (tool === 'sops') {
@@ -462,8 +468,30 @@ function cmdReads(words: Cmd, depth: number): boolean {
   return false
 }
 
+// A command line that may have changed the encrypted file, so the values to
+// mask must be read again before its result is shown. Only the form the guard
+// lets through counts: `kilo-secrets set` or `sync` as a command of the line.
+// A line that cannot be parsed counts too: a refresh too many costs one read.
+export function writesFile(command: string): boolean {
+  try {
+    return parse(command).cmds.some(c => {
+      if (c.length === 0 || base(c[0]!) !== 'kilo-secrets') return false
+      const sub = c.slice(1).find(a => !a.startsWith('-'))
+      return sub === 'set' || sub === 'sync'
+    })
+  } catch {
+    return true
+  }
+}
+
+// Variables that steer git, sops, Python or the loader. A line that writes the
+// file may not name one, however it is set: an assignment, `export`, `declare`.
+// Reading one (`$HOME`, `${PATH}`) is fine.
+const STEERS = /(^|[^A-Za-z0-9_${])(GIT_\w*|SOPS_\w*|PYTHON\w*|LD_\w*|DYLD_\w*|XDG_\w*|SSH_ASKPASS|PATH|HOME|EDITOR|VISUAL|PAGER)\b/
+
 export function readsKeychain(command: string, depth = 0): boolean {
   if (depth > 4) return true
+  if (depth === 0 && STEERS.test(command) && writesFile(command)) return true
   const { cmds, subs, bodies } = parse(command)
   return (
     cmds.some(c => cmdReads(c, depth)) ||
