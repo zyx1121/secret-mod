@@ -6,7 +6,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/zyx1121/secret-mod/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/zyx1121/secret-mod/actions)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-mod-d97757?style=flat-square)](https://github.com/anthropics/claude-code/tree/main/mods)
-[![macOS](https://img.shields.io/badge/macOS%20%2B%20Linux%20read--only-000000?style=flat-square&logo=apple)](hooks)
+[![macOS](https://img.shields.io/badge/macOS%20%2B%20Linux-000000?style=flat-square&logo=apple)](hooks)
 [![License](https://img.shields.io/github/license/zyx1121/secret-mod?style=flat-square)](LICENSE)
 
 **English** | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md)
@@ -80,7 +80,8 @@ For the secret `nycu-portal`, `run` sets:
 - The Bash guard judges the command line only. A command that git or a container runs from the line (`git -c alias.x='!…'`, `rebase --exec`, `bisect run`, `docker run img …`) is judged, but a script file, a git hook, a Dockerfile or an alias saved by an earlier command is not; masking still covers values of 8 or more characters.
 - When the keychain cannot be read (locked, or over ssh), tool results are withheld until it can.
 - The form shows what you type in plain text.
-- The form and the keychain need macOS. On another system the mod is read-only: it reads the sops file through a `kilo-secrets` command on the PATH (`meta`, `dump`, `get`), so `list`, `run` and the masking work, and `ask` and `delete` say to use the Mac.
+- The keychain needs macOS. On another system the secrets live in the sops file, through a `kilo-secrets` command on the PATH: `list`, `run` and the masking read it (`meta`, `dump`, `get`), and `ask` writes it (`set`, which also pushes the file). `delete` says to use the Mac.
+- In Bash, `kilo-secrets set` and `sync` may run: they print no value. A value piped into `set` from another command stays out of the conversation.
 
 ## For AI agents
 

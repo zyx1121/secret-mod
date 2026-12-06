@@ -433,7 +433,7 @@ function cmdReads(words: Cmd, depth: number): boolean {
       const args = words.slice(i + 1)
       const sub = args.find(a => !a.startsWith('-'))
       // kilo-secrets: only the commands that print no value may run.
-      if (tool === 'kilo-secrets' && sub !== undefined && !['list', 'meta', 'export'].includes(sub)) return true
+      if (tool === 'kilo-secrets' && sub !== undefined && !['list', 'meta', 'export', 'set', 'sync'].includes(sub)) return true
       // sops: its default action opens the decrypted file, and a flag can
       // decrypt in several spellings, so only the commands that never decrypt may run.
       if (tool === 'sops') {

@@ -21,7 +21,8 @@ const quote = (s: string) => `"${s.replace(/["\\\n]/g, ' ')}"`
 
 // Where the secrets live. On macOS: the login keychain. On any other system:
 // the encrypted file that `kilo-secrets` decrypts with this machine's own age
-// key. That file is exported from the keychain, so it is read-only here.
+// key. That file is the source every machine shares: `kilo-secrets set` writes
+// a secret into it and pushes it. It has no command that removes one.
 type Backend = 'keychain' | 'file'
 let backend: Backend | undefined
 // Only a probe that succeeded is kept: a failed one throws, so the caller
@@ -34,9 +35,9 @@ async function where($: any): Promise<Backend> {
   return (backend = os === 'Darwin' ? 'keychain' : 'file')
 }
 
-const READ_ONLY =
-  'secret-mod: on this machine the secrets come from the encrypted file that the Mac exports, so they are read-only here. ' +
-  'Add, change or delete the secret on the Mac (workbench); it arrives here within a few minutes.'
+const NO_DELETE =
+  'secret-mod: on this machine the secrets live in the encrypted file, and nothing here removes one from it. ' +
+  'Delete the secret on the Mac (workbench). To change a value, call ask with the same name.'
 
 // Neither listing prints a value: `security dump-keychain` without -d gives
 // attributes only, and `kilo-secrets meta` gives name, account and comment.
@@ -188,6 +189,45 @@ async function save($: any, req: SecretRequest): Promise<string | undefined> {
     req.fields.length === 1 && only
       ? draft[only] ?? ''
       : JSON.stringify(Object.fromEntries(req.fields.map(f => [f, draft[f]])))
+  if ((await where($)) === 'file') {
+    const problem = await saveToFile($, req, account, value)
+    if (problem) return problem
+  } else {
+    const problem = await saveToKeychain($, req, account, value)
+    if (problem) return problem
+  }
+
+  const meta: SecretMeta = {
+    account,
+    fields: req.fields,
+    purpose: req.purpose,
+    updatedAt: new Date().toISOString(),
+  }
+  await $.store.set(metaKey(req.name), meta)
+  refreshKnown($)
+  return undefined
+}
+
+// `kilo-secrets set` reads the value from stdin, writes it into the encrypted
+// file and pushes it. --raw keeps every byte: the form's value has no line
+// break to drop.
+async function saveToFile($: any, req: SecretRequest, account: string, value: string): Promise<string | undefined> {
+  const args = ['kilo-secrets', 'set', PREFIX + req.name, '--raw', '--comment', req.purpose]
+  if (req.exists) {
+    // A stored secret keeps its account: the Mac's keychain finds an item by
+    // service and account, so another account there would be a second item.
+    if (req.account && account !== (await readAccount($, req.name))) return 'A stored secret keeps its account here. Change the account on the Mac.'
+  } else {
+    args.push('--account', account, '--label', PREFIX + req.name)
+  }
+  const r = await $.process.run(args, { stdin: value, timeoutMs: 90_000 })
+  // With the remote out of reach the value is stored in this machine's clone,
+  // and the next run pushes it: the secret is usable here at once.
+  if (r.exitCode !== 0 && !/stored in this clone/.test(String(r.stderr))) return 'kilo-secrets could not store the secret.'
+  return undefined
+}
+
+async function saveToKeychain($: any, req: SecretRequest, account: string, value: string): Promise<string | undefined> {
   // The value goes through stdin as hex, never through argv.
   const line = [
     'add-generic-password -U',
@@ -199,15 +239,6 @@ async function save($: any, req: SecretRequest): Promise<string | undefined> {
   ].join(' ')
   const r = await $.process.run(['security', '-i'], { stdin: line + '\n' })
   if (r.exitCode !== 0 || /error/i.test(r.stdout + r.stderr)) return 'The keychain refused the item.'
-
-  const meta: SecretMeta = {
-    account,
-    fields: req.fields,
-    purpose: req.purpose,
-    updatedAt: new Date().toISOString(),
-  }
-  await $.store.set(metaKey(req.name), meta)
-  refreshKnown($)
   return undefined
 }
 
@@ -223,7 +254,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'ask',
       description:
-        'Ask Loki to type a credential into a form. The value is saved to the macOS login keychain as kilo/<name>; you never see it. Works on macOS only: elsewhere the secrets are read-only. Returns at once: a message arrives when Loki saves or cancels, so end your turn after calling. Then use the run tool with the name.',
+        'Ask Loki to type a credential into a form. The value is saved as kilo/<name>, in the macOS login keychain or, on another system, in the encrypted kilo-secrets file; you never see it. Returns at once: a message arrives when Loki saves or cancels, so end your turn after calling. Then use the run tool with the name.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -261,7 +292,7 @@ export const register: Register = on => {
     })
     await $.tool.register({
       name: 'delete',
-      description: 'Delete kilo/<name> from the keychain. Loki confirms in a dialog first. To change a value, call ask with the same name instead.',
+      description: 'Delete kilo/<name> from the keychain. Loki confirms in a dialog first. Works on macOS only. To change a value, call ask with the same name instead.',
       inputSchema: {
         type: 'object',
         properties: { name: { type: 'string', description: 'Name without the kilo/ prefix' } },
@@ -274,7 +305,6 @@ export const register: Register = on => {
   on('tool.call', { tool: 'mcp__secret-mod__ask' }, async ($, e: any) => {
     const name = String(e.name ?? '').replace(/^kilo\//, '')
     if (!NAME.test(name)) return fail('name must be lowercase letters, digits and hyphens.')
-    if ((await where($)) === 'file') return fail(READ_ONLY)
     const fields: string[] = Array.isArray(e.fields) && e.fields.length ? e.fields.map(String) : ['password']
     if (!fields.every(f => FIELD.test(f)) || new Set(fields).size !== fields.length)
       return fail('fields must be unique lowercase names like "password" or "api_key".')
@@ -298,7 +328,7 @@ export const register: Register = on => {
   on('tool.call', { tool: 'mcp__secret-mod__delete' }, async ($: any, e: any) => {
     const name = String(e.name ?? '').replace(/^kilo\//, '')
     if (!NAME.test(name)) return fail('name must be lowercase letters, digits and hyphens.')
-    if ((await where($)) === 'file') return fail(READ_ONLY)
+    if ((await where($)) === 'file') return fail(NO_DELETE)
     if ((await readValue($, name)) === undefined) return fail(`No keychain item ${PREFIX}${name}.`)
     let answer = 'Keep'
     try {
