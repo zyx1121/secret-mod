@@ -1,7 +1,7 @@
 {
   "name": "secret-mod",
   "version": "0.4.0",
-  "description": "Ask for credentials in a form, keep them in the macOS keychain, and run commands with them without showing the values to Claude; on Linux it reads and writes the encrypted kilo-secrets file",
+  "description": "Ask for credentials in a form, keep them in the macOS keychain, and run commands with them without showing the values to Claude; on Linux it reads the encrypted kilo-secrets file and lets a command write it",
   "types": "./types/index.d.ts",
   "author": {
     "name": "zyx1121"

@@ -433,7 +433,11 @@ function cmdReads(words: Cmd, depth: number): boolean {
       const args = words.slice(i + 1)
       const sub = args.find(a => !a.startsWith('-'))
       // kilo-secrets: only the commands that print no value may run.
-      if (tool === 'kilo-secrets' && sub !== undefined && !['list', 'meta', 'export'].includes(sub)) return true
+      if (tool === 'kilo-secrets' && sub !== undefined && !['list', 'meta', 'export', 'set', 'sync'].includes(sub)) return true
+      // set and sync run git and sops, which take commands and keys from their
+      // environment. kilo-secrets trims it; here the line itself must give them
+      // nothing: no assignment and no wrapper in front of the program.
+      if (tool === 'kilo-secrets' && (sub === 'set' || sub === 'sync') && i !== 0) return true
       // sops: its default action opens the decrypted file, and a flag can
       // decrypt in several spellings, so only the commands that never decrypt may run.
       if (tool === 'sops') {
@@ -461,6 +465,11 @@ function cmdReads(words: Cmd, depth: number): boolean {
   }
   return false
 }
+
+// A command line that may have changed the encrypted file, so the values to
+// mask must be read again before its result is shown. Loose on purpose: a
+// refresh too many costs one read.
+export const writesFile = (command: string): boolean => /kilo-secrets\b[^\n]*\b(set|sync)\b/.test(command)
 
 export function readsKeychain(command: string, depth = 0): boolean {
   if (depth > 4) return true

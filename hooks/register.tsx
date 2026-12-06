@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { SecretMeta, SecretRequest } from '../types'
-import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseDump, parseItems, parseMeta, PREFIX, readsKeychain, toHex, variants } from './secrets'
+import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseDump, parseItems, parseMeta, PREFIX, readsKeychain, toHex, variants, writesFile } from './secrets'
 
 // Values never leave this module: the model gets names, env var names and
 // masked output only.
@@ -14,8 +14,6 @@ const pending = atom({ plugin: 'secret-mod', key: 'pending' } as const, [] as Se
 
 // Typed values of the open form, keyed by request id then field.
 const drafts: Record<string, Record<string, string>> = {}
-// The requests whose save is under way.
-const saving = new Set<string>()
 
 const text = (s: string) => ({ result: s })
 const fail = (s: string) => ({ result: s, isError: true as const })
@@ -24,7 +22,8 @@ const quote = (s: string) => `"${s.replace(/["\\\n]/g, ' ')}"`
 // Where the secrets live. On macOS: the login keychain. On any other system:
 // the encrypted file that `kilo-secrets` decrypts with this machine's own age
 // key. That file is the source every machine shares: `kilo-secrets set` writes
-// a secret into it and pushes it. It has no command that removes one.
+// a secret into it and pushes it. The form stays on macOS: no client of a
+// session on such a machine can type into it.
 type Backend = 'keychain' | 'file'
 let backend: Backend | undefined
 // Only a probe that succeeded is kept: a failed one throws, so the caller
@@ -37,9 +36,13 @@ async function where($: any): Promise<Backend> {
   return (backend = os === 'Darwin' ? 'keychain' : 'file')
 }
 
+const NO_FORM =
+  'secret-mod: there is no form on this machine. A value that a command produces (a token an API returns) goes in with ' +
+  '`<command> | kilo-secrets set <name> --account <account> --comment "<what it is>"` through the run tool; it must not pass through the conversation. ' +
+  'A value Loki has to type is saved on the Mac (workbench) and arrives here within a few minutes.'
 const NO_DELETE =
-  'secret-mod: on this machine the secrets live in the encrypted file, and nothing here removes one from it. ' +
-  'Delete the secret on the Mac (workbench). To change a value, call ask with the same name.'
+  'secret-mod: nothing on this machine removes a secret from the encrypted file. Delete it on the Mac (workbench). ' +
+  'To change a value, store it again under the same name.'
 
 // Neither listing prints a value: `security dump-keychain` without -d gives
 // attributes only, and `kilo-secrets meta` gives name, account and comment.
@@ -191,55 +194,6 @@ async function save($: any, req: SecretRequest): Promise<string | undefined> {
     req.fields.length === 1 && only
       ? draft[only] ?? ''
       : JSON.stringify(Object.fromEntries(req.fields.map(f => [f, draft[f]])))
-  if ((await where($)) === 'file') {
-    const problem = await saveToFile($, req, account, value)
-    if (problem) return problem
-  } else {
-    const problem = await saveToKeychain($, req, account, value)
-    if (problem) return problem
-  }
-
-  const meta: SecretMeta = {
-    account,
-    fields: req.fields,
-    purpose: req.purpose,
-    updatedAt: new Date().toISOString(),
-  }
-  await $.store.set(metaKey(req.name), meta)
-  refreshKnown($)
-  return undefined
-}
-
-// `kilo-secrets set` reads the value from stdin, writes it into the encrypted
-// file and pushes it. --raw keeps every byte: the form's value has no line
-// break to drop.
-async function saveToFile($: any, req: SecretRequest, account: string, value: string): Promise<string | undefined> {
-  const args = ['kilo-secrets', 'set', PREFIX + req.name, '--raw', '--comment', req.purpose]
-  try {
-    if (req.exists) {
-      // A stored secret keeps its account: the Mac's keychain finds an item by
-      // service and account, so another account there would be a second item.
-      if (req.account && account !== (await readAccount($, req.name))) return 'A stored secret keeps its account here. Change the account on the Mac.'
-    } else {
-      args.push('--account', account, '--label', PREFIX + req.name)
-    }
-    const r = await $.process.run(args, { stdin: value, timeoutMs: 90_000 })
-    if (r.exitCode === 0) return undefined
-    // With the remote out of reach the value is stored in this machine's clone,
-    // and the next run pushes it: the secret is usable here at once. Its own
-    // words are not proof, so the value is read back.
-    const local = /stored in this clone, but not pushed/.test(String(r.stderr))
-    if (local && (await readValue($, req.name)) === value) return undefined
-    return 'kilo-secrets could not store the secret.'
-  } catch {
-    // The run did not start or did not end in time. It may have stored the
-    // value in the clone all the same, so the masking reads the file again.
-    refreshKnown($)
-    return 'kilo-secrets did not finish. Check the network, then save again.'
-  }
-}
-
-async function saveToKeychain($: any, req: SecretRequest, account: string, value: string): Promise<string | undefined> {
   // The value goes through stdin as hex, never through argv.
   const line = [
     'add-generic-password -U',
@@ -251,6 +205,15 @@ async function saveToKeychain($: any, req: SecretRequest, account: string, value
   ].join(' ')
   const r = await $.process.run(['security', '-i'], { stdin: line + '\n' })
   if (r.exitCode !== 0 || /error/i.test(r.stdout + r.stderr)) return 'The keychain refused the item.'
+
+  const meta: SecretMeta = {
+    account,
+    fields: req.fields,
+    purpose: req.purpose,
+    updatedAt: new Date().toISOString(),
+  }
+  await $.store.set(metaKey(req.name), meta)
+  refreshKnown($)
   return undefined
 }
 
@@ -266,7 +229,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'ask',
       description:
-        'Ask Loki to type a credential into a form. The value is saved as kilo/<name>, in the macOS login keychain or, on another system, in the encrypted kilo-secrets file; you never see it. Returns at once: a message arrives when Loki saves or cancels, so end your turn after calling. Then use the run tool with the name.',
+        'Ask Loki to type a credential into a form. The value is saved to the macOS login keychain as kilo/<name>; you never see it. Works on macOS only: elsewhere a command stores a value with `kilo-secrets set` through the run tool. Returns at once: a message arrives when Loki saves or cancels, so end your turn after calling. Then use the run tool with the name.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -304,7 +267,7 @@ export const register: Register = on => {
     })
     await $.tool.register({
       name: 'delete',
-      description: 'Delete kilo/<name> from the keychain. Loki confirms in a dialog first. Works on macOS only. To change a value, call ask with the same name instead.',
+      description: 'Delete kilo/<name> from the keychain. Loki confirms in a dialog first. To change a value, call ask with the same name instead.',
       inputSchema: {
         type: 'object',
         properties: { name: { type: 'string', description: 'Name without the kilo/ prefix' } },
@@ -317,23 +280,20 @@ export const register: Register = on => {
   on('tool.call', { tool: 'mcp__secret-mod__ask' }, async ($, e: any) => {
     const name = String(e.name ?? '').replace(/^kilo\//, '')
     if (!NAME.test(name)) return fail('name must be lowercase letters, digits and hyphens.')
+    if ((await where($)) === 'file') return fail(NO_FORM)
     const fields: string[] = Array.isArray(e.fields) && e.fields.length ? e.fields.map(String) : ['password']
     if (!fields.every(f => FIELD.test(f)) || new Set(fields).size !== fields.length)
       return fail('fields must be unique lowercase names like "password" or "api_key".')
-    const exists = (await readValue($, name)) !== undefined
-    const stored = exists ? await readAccount($, name) : ''
     const req: SecretRequest = {
       id: `${name}-${Date.now().toString(36)}`,
       name,
       purpose: String(e.purpose ?? ''),
-      // In the file a stored secret keeps its account. One stored without an
-      // account has none to show or to match, so the form does not ask.
-      account: e.account !== false && !(exists && stored === '' && (await where($)) === 'file'),
+      account: e.account !== false,
       fields,
-      exists,
+      exists: (await readValue($, name)) !== undefined,
     }
     // An update keeps the stored account unless Loki edits it.
-    drafts[req.id] = req.exists && req.account ? { account: stored } : {}
+    drafts[req.id] = req.exists && req.account ? { account: await readAccount($, name) } : {}
     await update($, pending, list => [...list, req])
     $.ui.toast(`Secret form for ${PREFIX}${name} is above the prompt: click it or press ctrl+x tab.`)
     return text(
@@ -379,6 +339,8 @@ export const register: Register = on => {
     if (e.tool === 'Bash' && typeof e.command === 'string' && readsKeychain(e.command)) return { deny: DENY }
     const r: any = await next(e)
     if (!r || r.deny !== undefined) return r
+    // The command may have stored a value: it is masked from this result on.
+    if (e.tool === 'Bash' && typeof e.command === 'string' && writesFile(e.command)) await startLoad($)
     if (!(await ensureKnown($))) return { deny: UNCHECKED }
     const text = typeof r.text === 'string' ? r.text : JSON.stringify(r.result ?? '')
     const maskedText = mask(text, known)
@@ -418,6 +380,7 @@ export const register: Register = on => {
     }
     const clip = (s: string) => (s.length > MAX_OUTPUT ? `${s.slice(0, MAX_OUTPUT)}\n[cut ${s.length - MAX_OUTPUT} chars]` : s)
     // Mask the streams alone, so a short value cannot eat the exit line.
+    if (writesFile(String(e.command))) await startLoad($)
     if (!(await ensureKnown($))) return fail(UNCHECKED)
     const all = [...masks, ...known]
     const stdout = mask(r.stdout, all)
@@ -440,17 +403,7 @@ export const register: Register = on => {
     const keys = [...(req.account ? ['account'] : []), ...req.fields]
 
     const submit = async () => {
-      // A save into the file takes seconds: a second Enter must not start another.
-      if (saving.has(req.id)) return
-      saving.add(req.id)
-      let problem: string | undefined
-      try {
-        problem = await save($, req)
-      } catch {
-        problem = 'The secret was not saved.'
-      } finally {
-        saving.delete(req.id)
-      }
+      const problem = await save($, req)
       if (problem) return $.ui.toast(problem)
       const p = envPrefix(req.name)
       await finish(
@@ -459,10 +412,7 @@ export const register: Register = on => {
         `secret-mod: Loki saved ${PREFIX}${req.name}. Use the run tool with secrets ["${req.name}"]; env ${p}${req.account ? `, ${p}_ACCOUNT` : ''}${req.fields.length > 1 ? ', ' + req.fields.map(f => `${p}_${f.toUpperCase()}`).join(', ') : ''}. Continue the task.`,
       )
     }
-    const cancel = () => {
-      if (saving.has(req.id)) return
-      return finish($, req, `secret-mod: Loki cancelled the form for ${PREFIX}${req.name}.`)
-    }
+    const cancel = () => finish($, req, `secret-mod: Loki cancelled the form for ${PREFIX}${req.name}.`)
     const nextField = (k: string) => {
       const i = keys.indexOf(k)
       const after = keys[i + 1]

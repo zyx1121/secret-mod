@@ -39,8 +39,8 @@ export CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1
 - 你自己贴进对话的值不会遮。
 - 读不到 keychain 时（上锁或经 ssh），tool 结果会先扣住，直到读得到。
 - 表单输入是明文显示。
-- keychain 需要 macOS。其他系统的密钥放在 sops 加密文件，通过 PATH 上的 `kilo-secrets` 存取：`list`、`run` 与遮罩读它(`meta`、`dump`、`get`)，`ask` 写它(`set`，同时推送加密文件)。`delete` 会请你回 Mac 操作。
-- Bash 里 guard 仍会拦 `kilo-secrets set` 与 `sync`：两者会运行 git，调用端的环境变量能左右它。命令要把自己产生的值(例如 API 返回的 token)存起来时，在 `run` 里用管道送进 `kilo-secrets set`。
+- keychain 需要 macOS。其他系统的密钥放在 sops 加密文件，通过 PATH 上的 `kilo-secrets` 存取：`list`、`run` 与遮罩读它(`meta`、`dump`、`get`)。那里没有表单：`ask` 会说明怎么用 `kilo-secrets set` 存值，`delete` 会请你回 Mac 操作。
+- Bash 与 `run` 都可以运行 `kilo-secrets set` 与 `sync`：两者不输出值，所以命令自己产生的值(例如 API 返回的 token)可以用管道送进 `set`，不会进入对话。前面不能有赋值或包装命令(`GIT_…=… kilo-secrets sync`、`env … kilo-secrets set`)，这类写法会被拦，因为 git 与 sops 会从环境变量拿命令与密钥。
 
 ## 许可
 

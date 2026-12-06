@@ -80,8 +80,8 @@ For the secret `nycu-portal`, `run` sets:
 - The Bash guard judges the command line only. A command that git or a container runs from the line (`git -c alias.x='!…'`, `rebase --exec`, `bisect run`, `docker run img …`) is judged, but a script file, a git hook, a Dockerfile or an alias saved by an earlier command is not; masking still covers values of 8 or more characters.
 - When the keychain cannot be read (locked, or over ssh), tool results are withheld until it can.
 - The form shows what you type in plain text.
-- The keychain needs macOS. On another system the secrets live in the sops file, through a `kilo-secrets` command on the PATH: `list`, `run` and the masking read it (`meta`, `dump`, `get`), and `ask` writes it (`set`, which also pushes the file). `delete` says to use the Mac.
-- In Bash the guard still stops `kilo-secrets set` and `sync`: they run git, which the caller's environment can steer. A command that must store a value it produced (a token an API returns) pipes it into `kilo-secrets set` inside `run`.
+- The keychain needs macOS. On another system the secrets live in the sops file, through a `kilo-secrets` command on the PATH: `list`, `run` and the masking read it (`meta`, `dump`, `get`). There is no form there: `ask` says how to store a value with `kilo-secrets set`, and `delete` says to use the Mac.
+- `kilo-secrets set` and `sync` may run, in Bash and in `run`: they print no value, so a value a command produced (a token an API returns) can be piped into `set` without entering the conversation. They must stand alone: an assignment or a wrapper in front (`GIT_…=… kilo-secrets sync`, `env … kilo-secrets set`) is stopped, since git and sops take commands and keys from their environment.
 
 ## For AI agents
 
