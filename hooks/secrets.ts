@@ -311,6 +311,12 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
     const m = kv.match(/^alias\.([^=]+)=/i)
     if (m) aliases.set(m[1]!.toLowerCase(), val)
   }
+  // `GIT_CONFIG_COUNT=n GIT_CONFIG_KEY_<i>=alias.x GIT_CONFIG_VALUE_<i>=…`
+  // sets config the way `-c` does.
+  for (const [k, key] of env) {
+    const n = k.match(/^GIT_CONFIG_KEY_(\d+)$/)?.[1]
+    if (n !== undefined) alias(`${key}=`, env.get(`GIT_CONFIG_VALUE_${n}`) ?? '')
+  }
   let sub = ''
   let subAt = -1
   for (let i = at + 1; i < words.length; i++) {
@@ -343,7 +349,8 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
   // An alias that names a git command runs git again with its words in front:
   // that git line is judged as a command, so a chain of aliases (or a loop,
   // which stops at the depth limit and is denied) is followed to its end.
-  else if (run !== undefined) tails.push(['git', ...globals, ...parse(run).cmds.flat(), ...rest])
+  // The assignments in front go along, so `GIT_CONFIG_*` aliases stay set.
+  else if (run !== undefined) tails.push([...words.slice(0, at).filter(w => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)), 'git', ...globals, ...parse(run).cmds.flat(), ...rest])
   // An own property only: `git constructor` must not reach Object.prototype.
   const opts = [...(Object.hasOwn(GIT_CMD_OPTS, sub) ? GIT_CMD_OPTS[sub]! : []), ...GIT_ANY_OPTS]
   // git accepts any unambiguous prefix of a long option (`--exe` for `--exec`),
@@ -394,12 +401,15 @@ const CONTAINER_ARGS = new Set([
   '--expose', '--volumes-from', '--cidfile', '--runtime', '--stop-signal', '--stop-timeout', '--detach-keys',
   '--userns', '--group-add', '--attach', '--cpu-shares', '--cgroupns', '--uts', '--isolation', '--domainname',
   '--dns-search', '--dns-option', '--sysctl', '--storage-opt', '--health-cmd', '--health-interval', '--ip', '--mac-address',
+  '--health-timeout', '--health-retries', '--health-start-period', '--health-start-interval', '--health-on-failure',
+  '--health-startup-cmd', '--health-startup-interval', '--health-startup-retries', '--health-startup-success',
+  '--health-startup-timeout',
 ])
 // A short option, alone or last in a group (`-v x`, `-itv x`), whose value follows.
 const SHORT_ARG = /^-[a-zA-Z]*[evpwuhlmac]$/
 
 // Option values a container runs as a shell command.
-const CONTAINER_SCRIPTS = ['--health-cmd']
+const CONTAINER_SCRIPTS = ['--health-cmd', '--health-startup-cmd']
 
 // An `--entrypoint` value: podman takes a JSON array (`["sops","-d"]`) as
 // the program and its arguments; any other value is one program name.
@@ -414,25 +424,39 @@ function entryWords(v: string): Cmd {
 }
 
 // The command a container runs, from `docker run|exec|create … <image> cmd…`,
-// with `--entrypoint` in front, and the shell commands its options hold
-// (`--health-cmd`). Undefined when the line starts no container.
-function containerCmd(words: Cmd, at: number): { cmd: Cmd; scripts: string[] } | undefined {
+// with `--entrypoint` in front, and the commands its options hold
+// (`--health-cmd`, `--health-startup-cmd`): each as words when given as a JSON
+// array, as podman takes it, else as shell text. Those options are collected
+// from every word after the subcommand, so an option the parser does not know
+// (its value read as the image) cannot hide one. Undefined when the line
+// starts no container.
+function containerCmd(words: Cmd, at: number): { cmd: Cmd; scripts: string[]; argvs: Cmd[] } | undefined {
   const sub = words.findIndex((w, i) => i > at && ['run', 'exec', 'create'].includes(w))
   if (sub < 0) return undefined
-  let entry: Cmd = []
   const scripts: string[] = []
+  const argvs: Cmd[] = []
+  for (let i = sub + 1; i < words.length; i++) {
+    const w = words[i]!
+    const eq = w.indexOf('=')
+    const name = eq > 0 ? w.slice(0, eq) : w
+    const val = eq > 0 ? w.slice(eq + 1) : words[i + 1]
+    if (!CONTAINER_SCRIPTS.includes(name) || val === undefined) continue
+    const argv = entryWords(val)
+    if (argv.length === 1 && argv[0] === val) scripts.push(val)
+    else argvs.push(argv)
+  }
+  let entry: Cmd = []
   for (let i = sub + 1; i < words.length; i++) {
     const w = words[i]!
     if (w === '--') continue
-    if (!w.startsWith('-')) return { cmd: [...entry, ...words.slice(i + 1)], scripts }
+    if (!w.startsWith('-')) return { cmd: [...entry, ...words.slice(i + 1)], scripts, argvs }
     const eq = w.indexOf('=')
     const name = eq > 0 ? w.slice(0, eq) : w
     const val = eq > 0 ? w.slice(eq + 1) : words[i + 1]
     if (name === '--entrypoint' && val !== undefined) entry = entryWords(val)
-    if (CONTAINER_SCRIPTS.includes(name) && val !== undefined) scripts.push(val)
     if (CONTAINER_ARGS.has(w) || SHORT_ARG.test(w)) i++
   }
-  return { cmd: entry, scripts }
+  return { cmd: entry, scripts, argvs }
 }
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
@@ -472,6 +496,7 @@ function cmdReads(words: Cmd, depth: number): boolean {
     const c = containerCmd(words, at2)
     if (c && c.cmd.length > 0 && cmdReads(c.cmd, depth + 1)) return true
     if (c && c.scripts.some(s => readsKeychain(s, depth + 1))) return true
+    if (c && c.argvs.some(a => a.length > 0 && cmdReads(a, depth + 1))) return true
   }
   if (!READERS.has(prog)) {
     for (let i = 0; i < words.length; i++) {
