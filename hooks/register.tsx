@@ -14,6 +14,8 @@ const pending = atom({ plugin: 'secret-mod', key: 'pending' } as const, [] as Se
 
 // Typed values of the open form, keyed by request id then field.
 const drafts: Record<string, Record<string, string>> = {}
+// The requests whose save is under way.
+const saving = new Set<string>()
 
 const text = (s: string) => ({ result: s })
 const fail = (s: string) => ({ result: s, isError: true as const })
@@ -213,18 +215,28 @@ async function save($: any, req: SecretRequest): Promise<string | undefined> {
 // break to drop.
 async function saveToFile($: any, req: SecretRequest, account: string, value: string): Promise<string | undefined> {
   const args = ['kilo-secrets', 'set', PREFIX + req.name, '--raw', '--comment', req.purpose]
-  if (req.exists) {
-    // A stored secret keeps its account: the Mac's keychain finds an item by
-    // service and account, so another account there would be a second item.
-    if (req.account && account !== (await readAccount($, req.name))) return 'A stored secret keeps its account here. Change the account on the Mac.'
-  } else {
-    args.push('--account', account, '--label', PREFIX + req.name)
+  try {
+    if (req.exists) {
+      // A stored secret keeps its account: the Mac's keychain finds an item by
+      // service and account, so another account there would be a second item.
+      if (req.account && account !== (await readAccount($, req.name))) return 'A stored secret keeps its account here. Change the account on the Mac.'
+    } else {
+      args.push('--account', account, '--label', PREFIX + req.name)
+    }
+    const r = await $.process.run(args, { stdin: value, timeoutMs: 90_000 })
+    if (r.exitCode === 0) return undefined
+    // With the remote out of reach the value is stored in this machine's clone,
+    // and the next run pushes it: the secret is usable here at once. Its own
+    // words are not proof, so the value is read back.
+    const local = /stored in this clone, but not pushed/.test(String(r.stderr))
+    if (local && (await readValue($, req.name)) === value) return undefined
+    return 'kilo-secrets could not store the secret.'
+  } catch {
+    // The run did not start or did not end in time. It may have stored the
+    // value in the clone all the same, so the masking reads the file again.
+    refreshKnown($)
+    return 'kilo-secrets did not finish. Check the network, then save again.'
   }
-  const r = await $.process.run(args, { stdin: value, timeoutMs: 90_000 })
-  // With the remote out of reach the value is stored in this machine's clone,
-  // and the next run pushes it: the secret is usable here at once.
-  if (r.exitCode !== 0 && !/stored in this clone/.test(String(r.stderr))) return 'kilo-secrets could not store the secret.'
-  return undefined
 }
 
 async function saveToKeychain($: any, req: SecretRequest, account: string, value: string): Promise<string | undefined> {
@@ -308,16 +320,20 @@ export const register: Register = on => {
     const fields: string[] = Array.isArray(e.fields) && e.fields.length ? e.fields.map(String) : ['password']
     if (!fields.every(f => FIELD.test(f)) || new Set(fields).size !== fields.length)
       return fail('fields must be unique lowercase names like "password" or "api_key".')
+    const exists = (await readValue($, name)) !== undefined
+    const stored = exists ? await readAccount($, name) : ''
     const req: SecretRequest = {
       id: `${name}-${Date.now().toString(36)}`,
       name,
       purpose: String(e.purpose ?? ''),
-      account: e.account !== false,
+      // In the file a stored secret keeps its account. One stored without an
+      // account has none to show or to match, so the form does not ask.
+      account: e.account !== false && !(exists && stored === '' && (await where($)) === 'file'),
       fields,
-      exists: (await readValue($, name)) !== undefined,
+      exists,
     }
     // An update keeps the stored account unless Loki edits it.
-    drafts[req.id] = req.exists && req.account ? { account: await readAccount($, name) } : {}
+    drafts[req.id] = req.exists && req.account ? { account: stored } : {}
     await update($, pending, list => [...list, req])
     $.ui.toast(`Secret form for ${PREFIX}${name} is above the prompt: click it or press ctrl+x tab.`)
     return text(
@@ -424,7 +440,17 @@ export const register: Register = on => {
     const keys = [...(req.account ? ['account'] : []), ...req.fields]
 
     const submit = async () => {
-      const problem = await save($, req)
+      // A save into the file takes seconds: a second Enter must not start another.
+      if (saving.has(req.id)) return
+      saving.add(req.id)
+      let problem: string | undefined
+      try {
+        problem = await save($, req)
+      } catch {
+        problem = 'The secret was not saved.'
+      } finally {
+        saving.delete(req.id)
+      }
       if (problem) return $.ui.toast(problem)
       const p = envPrefix(req.name)
       await finish(
@@ -433,7 +459,10 @@ export const register: Register = on => {
         `secret-mod: Loki saved ${PREFIX}${req.name}. Use the run tool with secrets ["${req.name}"]; env ${p}${req.account ? `, ${p}_ACCOUNT` : ''}${req.fields.length > 1 ? ', ' + req.fields.map(f => `${p}_${f.toUpperCase()}`).join(', ') : ''}. Continue the task.`,
       )
     }
-    const cancel = () => finish($, req, `secret-mod: Loki cancelled the form for ${PREFIX}${req.name}.`)
+    const cancel = () => {
+      if (saving.has(req.id)) return
+      return finish($, req, `secret-mod: Loki cancelled the form for ${PREFIX}${req.name}.`)
+    }
     const nextField = (k: string) => {
       const i = keys.indexOf(k)
       const after = keys[i + 1]

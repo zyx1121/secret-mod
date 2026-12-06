@@ -81,7 +81,7 @@ For the secret `nycu-portal`, `run` sets:
 - When the keychain cannot be read (locked, or over ssh), tool results are withheld until it can.
 - The form shows what you type in plain text.
 - The keychain needs macOS. On another system the secrets live in the sops file, through a `kilo-secrets` command on the PATH: `list`, `run` and the masking read it (`meta`, `dump`, `get`), and `ask` writes it (`set`, which also pushes the file). `delete` says to use the Mac.
-- In Bash, `kilo-secrets set` and `sync` may run: they print no value. A value piped into `set` from another command stays out of the conversation.
+- In Bash the guard still stops `kilo-secrets set` and `sync`: they run git, which the caller's environment can steer. A command that must store a value it produced (a token an API returns) pipes it into `kilo-secrets set` inside `run`.
 
 ## For AI agents
 
