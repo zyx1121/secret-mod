@@ -77,7 +77,7 @@ For the secret `nycu-portal`, `run` sets:
 - Masking stops the value itself, not what a command derives from it. A hash or a length still reaches Claude.
 - Outside `run`, values shorter than 8 characters are not masked, so common words stay readable.
 - A value you paste into the prompt yourself is not masked.
-- The Bash guard judges the command line only. A command that git or a container runs from the line (`git -c alias.x='!…'`, `rebase --exec`, `bisect run`, `docker run img …`) is judged, but a script file, a git hook, a Dockerfile or an alias saved by an earlier command is not; masking still covers values of 8 or more characters.
+- The Bash guard judges the command line only. A command that git or a container runs from the line (`git -c alias.x='!…'` and aliases that lead to one, `rebase -x` alone or in a flag cluster, `bisect run`, `docker run img …`, `--entrypoint` as a JSON array, `--health-cmd`) is judged, nesting deeper than 4 levels is denied, and a guard that fails denies the command, but a script file, a git hook, a Dockerfile or an alias saved by an earlier command is not; masking still covers values of 8 or more characters.
 - When the keychain cannot be read (locked, or over ssh), tool results are withheld until it can.
 - The form shows what you type in plain text.
 - The keychain needs macOS. On another system the secrets live in the sops file, through a `kilo-secrets` command on the PATH: `list`, `run` and the masking read it (`meta`, `dump`, `get`). There is no form there: `ask` says how to store a value with `kilo-secrets set`, and `delete` says to use the Mac.

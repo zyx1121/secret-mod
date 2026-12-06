@@ -300,11 +300,16 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
       scripts.push(value(m[2]!))
     }
   }
-  // Shell aliases (`alias.x=!…`) set on this line, by lower-case name.
+  // Aliases set on this line, by lower-case name: shell ones (`alias.x=!…`)
+  // and those that name another git command (`alias.a=b`), which may be a
+  // shell alias in turn.
   const aliases = new Map<string, string>()
+  // The words in front of the subcommand (`-c …`), kept so an expanded alias
+  // is judged with the same configuration.
+  const globals: string[] = []
   const alias = (kv: string, val: string) => {
     const m = kv.match(/^alias\.([^=]+)=/i)
-    if (m && val.startsWith('!')) aliases.set(m[1]!.toLowerCase(), val.slice(1))
+    if (m) aliases.set(m[1]!.toLowerCase(), val)
   }
   let sub = ''
   let subAt = -1
@@ -319,6 +324,7 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
     const ce = w === '--config-env' ? words[i + 1] : w.startsWith('--config-env=') ? w.slice('--config-env='.length) : undefined
     if (ce !== undefined) alias(ce, env.get(ce.slice(ce.indexOf('=') + 1)) ?? '')
     if (GIT_GLOBAL_ARGS.has(w)) {
+      globals.push(w, ...(i + 1 < words.length ? [words[i + 1]!] : []))
       i++
       continue
     }
@@ -327,12 +333,17 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
       subAt = i
       break
     }
+    globals.push(w)
   }
   if (subAt < 0) return { scripts, tails }
   const rest = words.slice(subAt + 1)
   // git appends the words after a shell alias to its value and runs the result.
   const run = aliases.get(sub.toLowerCase())
-  if (run !== undefined) scripts.push([run, ...rest.map(w => `'${w.replace(/'/g, `'\\''`)}'`)].join(' '))
+  if (run?.startsWith('!')) scripts.push([run.slice(1), ...rest.map(w => `'${w.replace(/'/g, `'\\''`)}'`)].join(' '))
+  // An alias that names a git command runs git again with its words in front:
+  // that git line is judged as a command, so a chain of aliases (or a loop,
+  // which stops at the depth limit and is denied) is followed to its end.
+  else if (run !== undefined) tails.push(['git', ...globals, ...parse(run).cmds.flat(), ...rest])
   // An own property only: `git constructor` must not reach Object.prototype.
   const opts = [...(Object.hasOwn(GIT_CMD_OPTS, sub) ? GIT_CMD_OPTS[sub]! : []), ...GIT_ANY_OPTS]
   // git accepts any unambiguous prefix of a long option (`--exe` for `--exec`),
@@ -345,8 +356,19 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
     if (isOpt(w) && i + 1 < rest.length) scripts.push(rest[i + 1]!)
     const eq = w.indexOf('=')
     if (eq > 0 && isOpt(w.slice(0, eq))) scripts.push(w.slice(eq + 1))
-    // A short option takes its value attached too: `-x'sops -d f'`.
-    for (const o of opts) if (/^-[a-z]$/.test(o) && w.startsWith(o) && w.length > 2) scripts.push(w.slice(2))
+    // A short option can sit in a cluster of flags (`-ix cmd`) and take its
+    // value attached (`-x'sops -d f'`, `-ixcmd`). Whatever follows its letter
+    // is the value, else the next word. A letter that is really the value of
+    // an earlier option only denies, which is the safe side.
+    if (/^-[^-]/.test(w) && !isOpt(w)) {
+      for (const o of opts) {
+        if (!/^-[a-zA-Z]$/.test(o)) continue
+        const k = w.indexOf(o[1]!, 1)
+        if (k < 0) continue
+        if (k + 1 < w.length) scripts.push(w.slice(k + 1))
+        else if (i + 1 < rest.length) scripts.push(rest[i + 1]!)
+      }
+    }
   }
   if (sub === 'config') for (const w of rest) if (!w.startsWith('-')) scripts.push(value(w))
   if (sub === 'bisect' && rest[0] === 'run') tails.push(rest.slice(1))
@@ -376,21 +398,41 @@ const CONTAINER_ARGS = new Set([
 // A short option, alone or last in a group (`-v x`, `-itv x`), whose value follows.
 const SHORT_ARG = /^-[a-zA-Z]*[evpwuhlmac]$/
 
+// Option values a container runs as a shell command.
+const CONTAINER_SCRIPTS = ['--health-cmd']
+
+// An `--entrypoint` value: podman takes a JSON array (`["sops","-d"]`) as
+// the program and its arguments; any other value is one program name.
+function entryWords(v: string): Cmd {
+  if (v.trimStart().startsWith('[')) {
+    try {
+      const a = JSON.parse(v)
+      if (Array.isArray(a)) return a.map(String)
+    } catch {}
+  }
+  return [v]
+}
+
 // The command a container runs, from `docker run|exec|create … <image> cmd…`,
-// with `--entrypoint` in front. Undefined when the line starts no container.
-function containerCmd(words: Cmd, at: number): Cmd | undefined {
+// with `--entrypoint` in front, and the shell commands its options hold
+// (`--health-cmd`). Undefined when the line starts no container.
+function containerCmd(words: Cmd, at: number): { cmd: Cmd; scripts: string[] } | undefined {
   const sub = words.findIndex((w, i) => i > at && ['run', 'exec', 'create'].includes(w))
   if (sub < 0) return undefined
-  let entry: string | undefined
+  let entry: Cmd = []
+  const scripts: string[] = []
   for (let i = sub + 1; i < words.length; i++) {
     const w = words[i]!
     if (w === '--') continue
-    if (!w.startsWith('-')) return [...(entry ? [entry] : []), ...words.slice(i + 1)]
-    if (w.startsWith('--entrypoint=')) entry = w.slice('--entrypoint='.length)
-    else if (w === '--entrypoint') entry = words[i + 1]
+    if (!w.startsWith('-')) return { cmd: [...entry, ...words.slice(i + 1)], scripts }
+    const eq = w.indexOf('=')
+    const name = eq > 0 ? w.slice(0, eq) : w
+    const val = eq > 0 ? w.slice(eq + 1) : words[i + 1]
+    if (name === '--entrypoint' && val !== undefined) entry = entryWords(val)
+    if (CONTAINER_SCRIPTS.includes(name) && val !== undefined) scripts.push(val)
     if (CONTAINER_ARGS.has(w) || SHORT_ARG.test(w)) i++
   }
-  return entry ? [entry] : []
+  return { cmd: entry, scripts }
 }
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
@@ -399,6 +441,10 @@ const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
 // Judged by the words, not by the program name, so a wrapper with options
 // (`env -i`, `sudo -u x`) or a program held in a variable is still caught.
 function cmdReads(words: Cmd, depth: number): boolean {
+  // Past the nesting limit a command is not judged, so it is denied, as
+  // readsKeychain does: `git bisect run` or `docker run img` nested deeper
+  // must not fall back to treating git or the container as a reader.
+  if (depth > 4) return true
   const flags = words.filter(a => /^-[a-zA-Z]+$/.test(a))
   if (words.some(w => /^find-(generic|internet)-password$/.test(w)) && flags.some(f => /[wg]/.test(f))) return true
   if (words.includes('dump-keychain') && flags.some(f => f.includes('d'))) return true
@@ -418,13 +464,14 @@ function cmdReads(words: Cmd, depth: number): boolean {
   const prog = at2 < 0 ? '' : base(words[at2]!)
   if (prog === 'git') {
     const { scripts, tails } = gitRuns(words, at2)
-    if (depth <= 4 && (scripts.some(s => readsKeychain(s, depth + 1)) || tails.some(t => cmdReads(t, depth + 1)))) return true
+    if (scripts.some(s => readsKeychain(s, depth + 1)) || tails.some(t => cmdReads(t, depth + 1))) return true
   }
   // A container runs the command after the image (or the container of `exec`)
   // like any wrapper, so that command is judged on its own.
-  if (CONTAINERS.has(prog) && depth <= 4) {
+  if (CONTAINERS.has(prog)) {
     const c = containerCmd(words, at2)
-    if (c && c.length > 0 && cmdReads(c, depth + 1)) return true
+    if (c && c.cmd.length > 0 && cmdReads(c.cmd, depth + 1)) return true
+    if (c && c.scripts.some(s => readsKeychain(s, depth + 1))) return true
   }
   if (!READERS.has(prog)) {
     for (let i = 0; i < words.length; i++) {
@@ -452,7 +499,7 @@ function cmdReads(words: Cmd, depth: number): boolean {
     }
     // An argument that holds a whole command (`env -S "…"`, `script -c "…"`,
     // `watch "…"`) is judged as one.
-    if (depth <= 4) for (const w of words) if (/\s/.test(w) && readsKeychain(w, depth + 1)) return true
+    for (const w of words) if (/\s/.test(w) && readsKeychain(w, depth + 1)) return true
   }
   // The age identity file opens every secret. Programs that only look at the
   // file's name or mode, and change nothing, may take its path; masking covers the other routes.
@@ -499,4 +546,14 @@ export function readsKeychain(command: string, depth = 0): boolean {
     // A heredoc is data unless its consumer is a shell, which runs it.
     bodies.some(b => b.cmd.some(w => SHELLS.has(base(w))) && readsKeychain(b.body, depth + 1))
   )
+}
+
+// The Bash guard as the hook calls it: a guard that throws denies, so an
+// input the parser cannot handle never runs unjudged.
+export function bashDenied(command: string, judge: (c: string) => boolean = readsKeychain): boolean {
+  try {
+    return judge(command)
+  } catch {
+    return true
+  }
 }
