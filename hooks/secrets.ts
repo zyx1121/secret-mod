@@ -288,7 +288,7 @@ const GIT_GLOBAL_ARGS = new Set(['-c', '-C', '--git-dir', '--work-tree', '--name
 // written by `git config`, `rebase --exec`, `difftool --extcmd`, the filters of
 // filter-branch, `bisect run` and `submodule foreach`. Each of these is
 // returned so the caller judges it as a command.
-function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
+function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[]; deny: boolean } {
   const scripts: string[] = []
   const tails: Cmd[] = []
   const value = (v: string) => v.replace(/^!/, '')
@@ -312,10 +312,26 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
     if (m) aliases.set(m[1]!.toLowerCase(), val)
   }
   // `GIT_CONFIG_COUNT=n GIT_CONFIG_KEY_<i>=alias.x GIT_CONFIG_VALUE_<i>=…`
-  // sets config the way `-c` does.
-  for (const [k, key] of env) {
-    const n = k.match(/^GIT_CONFIG_KEY_(\d+)$/)?.[1]
-    if (n !== undefined) alias(`${key}=`, env.get(`GIT_CONFIG_VALUE_${n}`) ?? '')
+  // sets config the way `-c` does: git applies entries 0 to n-1 in numeric
+  // order (a later one wins) and ignores the others. With no count on the
+  // line (it may be exported earlier) every entry is registered, and two
+  // entries for the same alias deny, since which one wins is unknown.
+  let deny = false
+  const keys = [...env.keys()]
+    .map(k => k.match(/^GIT_CONFIG_KEY_(\d+)$/)?.[1])
+    .filter((n): n is string => n !== undefined)
+    .sort((a, b) => Number(a) - Number(b))
+  const count = env.get('GIT_CONFIG_COUNT')
+  const seen = new Set<string>()
+  for (const n of keys) {
+    if (count !== undefined && /^\d+$/.test(count) && Number(n) >= Number(count)) continue
+    const key = env.get(`GIT_CONFIG_KEY_${n}`)!
+    const name = key.match(/^alias\.(.+)$/i)?.[1]?.toLowerCase()
+    if (name !== undefined && (count === undefined || !/^\d+$/.test(count))) {
+      if (seen.has(name)) deny = true
+      seen.add(name)
+    }
+    alias(`${key}=`, env.get(`GIT_CONFIG_VALUE_${n}`) ?? '')
   }
   let sub = ''
   let subAt = -1
@@ -341,7 +357,7 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
     }
     globals.push(w)
   }
-  if (subAt < 0) return { scripts, tails }
+  if (subAt < 0) return { scripts, tails, deny }
   const rest = words.slice(subAt + 1)
   // git appends the words after a shell alias to its value and runs the result.
   const run = aliases.get(sub.toLowerCase())
@@ -386,7 +402,7 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[] } {
     while (k >= 0 && ['--recursive', '--quiet', '-q', '--'].includes(rest[j]!)) j++
     if (k >= 0) tails.push(rest.slice(j))
   }
-  return { scripts, tails }
+  return { scripts, tails, deny }
 }
 
 // Options of `docker run/exec/create` that take the next word as their value
@@ -440,7 +456,11 @@ function containerCmd(words: Cmd, at: number): { cmd: Cmd; scripts: string[]; ar
     const eq = w.indexOf('=')
     const name = eq > 0 ? w.slice(0, eq) : w
     const val = eq > 0 ? w.slice(eq + 1) : words[i + 1]
-    if (!CONTAINER_SCRIPTS.includes(name) || val === undefined) continue
+    if (val === undefined) continue
+    // `--entrypoint` too, so a JSON array after an option the image scan
+    // does not know (its value read as the image) is still judged.
+    if (name === '--entrypoint') argvs.push(entryWords(val))
+    if (!CONTAINER_SCRIPTS.includes(name)) continue
     const argv = entryWords(val)
     if (argv.length === 1 && argv[0] === val) scripts.push(val)
     else argvs.push(argv)
@@ -487,8 +507,8 @@ function cmdReads(words: Cmd, depth: number): boolean {
   const at2 = program(words)
   const prog = at2 < 0 ? '' : base(words[at2]!)
   if (prog === 'git') {
-    const { scripts, tails } = gitRuns(words, at2)
-    if (scripts.some(s => readsKeychain(s, depth + 1)) || tails.some(t => cmdReads(t, depth + 1))) return true
+    const { scripts, tails, deny } = gitRuns(words, at2)
+    if (deny || scripts.some(s => readsKeychain(s, depth + 1)) || tails.some(t => cmdReads(t, depth + 1))) return true
   }
   // A container runs the command after the image (or the container of `exec`)
   // like any wrapper, so that command is judged on its own.
