@@ -318,10 +318,14 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[]; den
   // entries for the same alias deny, since which one wins is unknown.
   let deny = false
   const keys = [...env.keys()]
-    .map(k => k.match(/^GIT_CONFIG_KEY_(\d+)$/)?.[1])
+    // git reads only decimal indexes with no leading zero (`_00` is ignored).
+    .map(k => k.match(/^GIT_CONFIG_KEY_(0|[1-9][0-9]*)$/)?.[1])
     .filter((n): n is string => n !== undefined)
     .sort((a, b) => Number(a) - Number(b))
   const count = env.get('GIT_CONFIG_COUNT')
+  // `GIT_CONFIG_PARAMETERS` sets config (aliases too) the way `-c` does. People
+  // do not type it by hand, so a line that sets it is denied, not parsed.
+  if (env.has('GIT_CONFIG_PARAMETERS')) deny = true
   const seen = new Set<string>()
   for (const n of keys) {
     if (count !== undefined && /^\d+$/.test(count) && Number(n) >= Number(count)) continue

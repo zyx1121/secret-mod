@@ -382,6 +382,8 @@ describe('secrets', () => {
       "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_1=alias.x GIT_CONFIG_VALUE_1='!sh' GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=log git x -c 'sops -d f'",
       "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' GIT_CONFIG_KEY_5=alias.x GIT_CONFIG_VALUE_5=log git x -c 'sops -d f'",
       "GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' GIT_CONFIG_KEY_1=alias.x GIT_CONFIG_VALUE_1=log git x -c 'sops -d f'",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' GIT_CONFIG_KEY_00=alias.x GIT_CONFIG_VALUE_00=log git x -c 'sops -d f'",
+      `GIT_CONFIG_PARAMETERS="'alias.x'='!sops -d f'" git x`,
       `podman run --arch amd64 --entrypoint '["sops","-d","f"]' img`,
       `docker run --annotation a=b --entrypoint '["sops","-d","f"]' img`,
       nest('git bisect run', 5),
