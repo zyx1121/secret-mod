@@ -348,7 +348,12 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[]; den
       alias(kv, val)
     }
     const ce = w === '--config-env' ? words[i + 1] : w.startsWith('--config-env=') ? w.slice('--config-env='.length) : undefined
-    if (ce !== undefined) alias(ce, env.get(ce.slice(ce.indexOf('=') + 1)) ?? '')
+    if (ce !== undefined) {
+      // The value comes from a variable: one not set on this line is unknown.
+      const name = ce.slice(ce.indexOf('=') + 1)
+      if (!env.has(name)) deny = true
+      alias(ce, env.get(name) ?? '')
+    }
     if (GIT_GLOBAL_ARGS.has(w)) {
       globals.push(w, ...(i + 1 < words.length ? [words[i + 1]!] : []))
       i++
@@ -484,6 +489,9 @@ function containerCmd(words: Cmd, at: number): { cmd: Cmd; scripts: string[]; ar
 }
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
+// Builtins that set or export variables.
+const ASSIGNERS = new Set(['export', 'declare', 'typeset', 'readonly', 'local', 'set'])
+const GIT_CONFIG_ENV = /^(GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_[A-Za-z0-9_]*|GIT_CONFIG_VALUE_[A-Za-z0-9_]*)(=|$)/
 const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
 
 // Judged by the words, not by the program name, so a wrapper with options
@@ -510,6 +518,14 @@ function cmdReads(words: Cmd, depth: number): boolean {
   // or describe (`rg sops`, `git grep sops`) are left alone.
   const at2 = program(words)
   const prog = at2 < 0 ? '' : base(words[at2]!)
+  // git's config from the environment is judged only when it is set in front
+  // of the git it reaches. Set anywhere else (exported, declared, a bare
+  // assignment, in front of another program) it may reach a later git unseen,
+  // so the command is denied.
+  if (prog !== 'git') {
+    const scope = at2 < 0 || ASSIGNERS.has(prog) ? words : words.slice(0, at2)
+    if (scope.some(w => GIT_CONFIG_ENV.test(w))) return true
+  }
   if (prog === 'git') {
     const { scripts, tails, deny } = gitRuns(words, at2)
     if (deny || scripts.some(s => readsKeychain(s, depth + 1)) || tails.some(t => cmdReads(t, depth + 1))) return true

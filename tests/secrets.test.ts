@@ -214,6 +214,11 @@ describe('secrets', () => {
       "git -C repo rebase -x'sops -d f' HEAD~1",
       "git -c alias.k='!security find-generic-password -s kilo/demo -w' k",
       "env GIT_PAGER='kilo-secrets dump' git log",
+      "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sops -d f'; git x | rev",
+      "export V='!sops -d f'; git --config-env=alias.x=V x",
+      'GIT_CONFIG_COUNT=1; export GIT_CONFIG_COUNT',
+      'declare -x GIT_CONFIG_PARAMETERS=x',
+      'GIT_CONFIG_KEY_0=alias.x make',
       "V='!sops -d f' git --config-env=alias.x=V x",
       'docker run --entrypoint sops img -d f',
       'docker run --entrypoint=kilo-secrets img dump',
@@ -402,6 +407,8 @@ describe('secrets', () => {
       "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=log GIT_CONFIG_KEY_1=alias.l GIT_CONFIG_VALUE_1='!sh' git l",
       `podman run --arch amd64 --entrypoint '["/bin/echo","hi"]' img`,
       `podman run --entrypoint '["/bin/echo","hi"]' img`,
+      'grep -rn GIT_CONFIG_COUNT docs',
+      'git log --grep GIT_CONFIG_COUNT',
       'docker run --entrypoint /bin/sh img -c true',
     ]) expect(readsKeychain(c)).toBe(false)
   })
