@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, toHex, variants, writesFile } from '../hooks/secrets'
+import { bashDenied, envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, toHex, variants, writesFile } from '../hooks/secrets'
 
 describe('secrets', () => {
   test('names map to env vars', async () => {
@@ -353,5 +353,62 @@ describe('secrets', () => {
       'git -C ~/.local/share/kilo-secrets restore f',
       'age-keygen -y ~/.config/sops/age/keys.txt',
     ]) expect(readsKeychain(c)).toBe(false)
+  })
+
+  test('git short option clusters, alias chains, container entrypoints and health checks are judged', async () => {
+    const nest = (wrap: string, n: number) => Array.from({ length: n }).reduce<string>(c => `${wrap} ${c}`, 'sops -d f')
+    for (const c of [
+      "git rebase -ix 'sops -d f' HEAD~1",
+      "git rebase -i -x 'sops -d f' HEAD~1",
+      "git rebase -ix'sops -d f' HEAD~1",
+      "git difftool -yx 'sops -d f'",
+      "git -c alias.a=b -c 'alias.b=!sops' a -d f",
+      "git -c alias.a=b -c alias.b=c -c 'alias.c=!sops -d f' a",
+      "git -c alias.a='rebase -x' a 'sops -d f'",
+      `podman run --entrypoint '["sops","-d","f"]' img`,
+      `docker run --entrypoint='["kilo-secrets","get","x"]' img`,
+      "docker run --health-cmd 'sops -d f' img",
+      "docker run --health-cmd='sops -d f' img",
+      "podman create --health-cmd 'kilo-secrets get x' img",
+      "docker run --health-timeout 5s --health-cmd='sops -d f' img",
+      "docker run --health-start-period=5s --health-retries 3 --health-cmd='sops -d f' img",
+      "docker run --health-start-interval 1s --health-cmd 'sops -d f' img",
+      `podman run --health-cmd='["sops","-d","f"]' img`,
+      `podman run --health-cmd '["kilo-secrets","get","x"]' img`,
+      "podman run --health-startup-cmd 'sops -d f' img",
+      "podman run --health-startup-cmd='sops -d f' img",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' git x -c 'sops -d f'",
+      "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=alias.a GIT_CONFIG_VALUE_0=b GIT_CONFIG_KEY_1=alias.b GIT_CONFIG_VALUE_1='!sops' git a -d f",
+      "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_1=alias.x GIT_CONFIG_VALUE_1='!sh' GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=log git x -c 'sops -d f'",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' GIT_CONFIG_KEY_5=alias.x GIT_CONFIG_VALUE_5=log git x -c 'sops -d f'",
+      "GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' GIT_CONFIG_KEY_1=alias.x GIT_CONFIG_VALUE_1=log git x -c 'sops -d f'",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' GIT_CONFIG_KEY_00=alias.x GIT_CONFIG_VALUE_00=log git x -c 'sops -d f'",
+      `GIT_CONFIG_PARAMETERS="'alias.x'='!sops -d f'" git x`,
+      `podman run --arch amd64 --entrypoint '["sops","-d","f"]' img`,
+      `docker run --annotation a=b --entrypoint '["sops","-d","f"]' img`,
+      nest('git bisect run', 5),
+      nest('git bisect run', 8),
+      nest('docker run img', 6),
+    ]) expect(readsKeychain(c)).toBe(true)
+    for (const c of [
+      'git rebase -i HEAD~3',
+      'git rebase -X theirs main',
+      'git -c alias.a=b -c alias.b=log a',
+      'git -c alias.l=log l --oneline',
+      "docker run --health-cmd 'curl -f localhost' img",
+      "docker run --health-timeout 5s --health-cmd='curl -f localhost' img",
+      `podman run --health-cmd '["curl","-f","localhost"]' img`,
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=log git l --oneline",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.l GIT_CONFIG_VALUE_0=log GIT_CONFIG_KEY_1=alias.l GIT_CONFIG_VALUE_1='!sh' git l",
+      `podman run --arch amd64 --entrypoint '["/bin/echo","hi"]' img`,
+      `podman run --entrypoint '["/bin/echo","hi"]' img`,
+      'docker run --entrypoint /bin/sh img -c true',
+    ]) expect(readsKeychain(c)).toBe(false)
+  })
+
+  test('a guard that throws denies the command', async () => {
+    expect(bashDenied('ls', () => { throw new Error('boom') })).toBe(true)
+    expect(bashDenied('ls')).toBe(false)
+    expect(bashDenied('sops -d f')).toBe(true)
   })
 })

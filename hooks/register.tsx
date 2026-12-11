@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { SecretMeta, SecretRequest } from '../types'
-import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseDump, parseItems, parseMeta, PREFIX, readsKeychain, toHex, variants, writesFile } from './secrets'
+import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseDump, parseItems, parseMeta, PREFIX, readsKeychain, toHex, variants, writesFile, bashDenied } from './secrets'
 
 // Values never leave this module: the model gets names, env var names and
 // masked output only.
@@ -336,7 +336,7 @@ export const register: Register = on => {
   // Wraps every tool call. Bash cannot read values out of the keychain, and a
   // result that carries a kilo/ value, failed calls included, is masked.
   on('tool.call', async ($, e: any, next) => {
-    if (e.tool === 'Bash' && typeof e.command === 'string' && readsKeychain(e.command)) return { deny: DENY }
+    if (e.tool === 'Bash' && typeof e.command === 'string' && bashDenied(e.command)) return { deny: DENY }
     const r: any = await next(e)
     if (!r || r.deny !== undefined) return r
     // The command may have stored a value: it is masked from this result on.
