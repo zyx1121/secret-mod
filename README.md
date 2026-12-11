@@ -76,6 +76,7 @@ For the secret `nycu-portal`, `run` sets:
 - Non-secret fields (host, url, user, ...) are masked only inside `run`, not in other tool results. Base64 of a `user:token` pair is masked.
 - Masking stops the value itself, not what a command derives from it. A hash or a length still reaches Claude.
 - Outside `run`, values shorter than 8 characters are not masked, so common words stay readable.
+- A value stored elsewhere (another machine, another session) is masked from the next tool result after the keychain or the encrypted file changes. A rewrite that keeps the file's size and modification time is caught within 15 s.
 - A value you paste into the prompt yourself is not masked.
 - The Bash guard judges the command line only. A command that git or a container runs from the line (`git -c alias.x='!…'` and aliases that lead to one, `rebase -x` alone or in a flag cluster, `bisect run`, `docker run img …`, `--entrypoint` as a JSON array, `--health-cmd` and `--health-startup-cmd`, as text or a JSON array, `GIT_CONFIG_KEY_<n>` aliases set on the line) is judged, a git line that sets `GIT_CONFIG_PARAMETERS` is denied, nesting deeper than 4 levels is denied, and a guard that fails denies the command, but a script file, a git hook, a Dockerfile or an alias saved by an earlier command is not; masking still covers values of 8 or more characters.
 - When the keychain cannot be read (locked, or over ssh), tool results are withheld until it can.

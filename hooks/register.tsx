@@ -89,7 +89,8 @@ async function readAgeKeys($: any): Promise<string[]> {
 // Every kilo/ value with its encodings, for masking other tools' results.
 // Values only accumulate, so a value that changed stays masked in both forms.
 // A refresh lists the keychain (one fast call) and reads only items whose
-// modification date changed; it is awaited once the cache is older than the TTL.
+// modification date changed; it is awaited once the cache is older than the TTL,
+// or as soon as the store's file changed (see `revision`).
 const KNOWN_TTL = 15_000
 const values = new Map<string, Set<string>>()
 const seen = new Map<string, string>()
@@ -100,6 +101,44 @@ let ready = false
 let loadedAt = 0
 let loading: Promise<void> | undefined
 
+// The file that holds the secrets: the encrypted file next to kilo-secrets
+// (its `bin/` sits in the repository that holds kilo.enc.json), or the login
+// keychain's database. Its size and modification time are checked before every
+// result, so a value another machine or command stored is masked at once, not
+// after the TTL. Found again on every load, so a moved store is followed; the
+// TTL alone covers a store not found, and a rewrite that keeps size and time.
+let storePath: string | undefined
+let loadedRevision: string | undefined
+
+async function findStore($: any): Promise<string | undefined> {
+  if ((await where($)) === 'file') {
+    const r = await $.process.run(['sh', '-c', 'command -v kilo-secrets'], { timeoutMs: 5_000 })
+    const bin = String(r.stdout).trim()
+    if (r.exitCode !== 0 || !bin.startsWith('/')) return undefined
+    const real = (await $.fs.stat(bin, { resolve: true }))?.realPath as string | undefined
+    if (!real) return undefined
+    const repo = real.split('/').slice(0, -2).join('/')
+    if (!repo) return undefined
+    return `${repo}/kilo.enc.json`
+  }
+  const r = await $.process.run(['sh', '-c', 'printf %s "$HOME"'], { timeoutMs: 5_000 })
+  const home = String(r.stdout).trim()
+  if (r.exitCode !== 0 || !home.startsWith('/')) return undefined
+  return `${home}/Library/Keychains/login.keychain-db`
+}
+
+// The store's revision, or undefined when it cannot be read: a store read at
+// the last load that cannot be read now counts as changed, and is loaded again.
+async function revision($: any): Promise<string | undefined> {
+  if (!storePath) return undefined
+  try {
+    const st = await $.fs.stat(storePath)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return undefined
+  }
+}
+
 function remember(name: string, value: string, account: string): void {
   const set = values.get(name) ?? new Set<string>()
   for (const v of [...globalValues(name, value), ...pairValues(name, value, account, MIN_GLOBAL)]) for (const x of variants(v)) set.add(x)
@@ -108,6 +147,13 @@ function remember(name: string, value: string, account: string): void {
 
 async function loadKnown($: any): Promise<void> {
   const file = (await where($)) === 'file'
+  // Read before the values: a change during the load is seen on the next check.
+  try {
+    storePath = await findStore($)
+  } catch {
+    storePath = undefined
+  }
+  const rev = await revision($)
   // The file backend cannot decrypt without an identity: when this read finds
   // none it failed, and a result that held the identity would pass unmasked.
   // On macOS the keychain does not need one, so a failed read there is skipped.
@@ -144,6 +190,7 @@ async function loadKnown($: any): Promise<void> {
   if (identities.size) known.push({ name: 'age-identity', values: [...identities] })
   ready = true
   loadedAt = Date.now()
+  loadedRevision = rev
 }
 
 // Starts a load after any running one, so a save is never covered by a load
@@ -165,8 +212,20 @@ function startLoad($: any): Promise<void> {
 }
 
 // Resolves to true when the cache is usable: masking without it would let values through.
+// A load already running may have read the store before it changed, so the
+// revision is checked again after it; a store that keeps changing is let go
+// after a few loads, as the TTL would.
 async function ensureKnown($: any): Promise<boolean> {
-  if (Date.now() - loadedAt > KNOWN_TTL && !loading) startLoad($)
+  for (let i = 0; i < 3; i++) {
+    if (loading) {
+      await loading
+      continue
+    }
+    const stale = Date.now() - loadedAt > KNOWN_TTL || (storePath !== undefined && (await revision($)) !== loadedRevision)
+    if (!stale) break
+    // Another result may have started the load while the store was read.
+    if (!loading) startLoad($)
+  }
   if (loading) await loading
   return ready
 }
