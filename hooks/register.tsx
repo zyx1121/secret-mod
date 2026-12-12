@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { SecretMeta, SecretRequest } from '../types'
-import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseDump, parseItems, parseMeta, PREFIX, readsKeychain, scriptsDenied, toHex, variants, writesFile, bashDenied } from './secrets'
+import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseDump, parseItems, parseMeta, PREFIX, readsKeychain, scriptsDenied, scriptText, toHex, variants, writesFile, bashDenied } from './secrets'
 
 // Values never leave this module: the model gets names, env var names and
 // masked output only.
@@ -242,8 +242,9 @@ const DENY =
   'mcp__secret-mod__list shows the names. Reading attributes without -w or -g is fine.'
 
 const SCRIPT_UNCHECKED =
-  'secret-mod: this command runs a script file that secret-mod cannot check (it is missing, too large, named through a variable or a glob, ' +
-  'or named again by the same command, which may rewrite it first). Run the script on its own line by its absolute path.'
+  'secret-mod: this command runs a script file that secret-mod cannot check (it is missing, over 4 MiB, named through a variable or a glob, ' +
+  'named by a relative path after a `cd`, or named again by the same command, which may rewrite it first). ' +
+  'Run an existing script on its own line by its literal absolute path.'
 
 let home: string | undefined
 async function homeDir($: any): Promise<string | undefined> {
@@ -275,11 +276,10 @@ async function readScript($: any, path: string): Promise<string | false | null |
   // A read over 4 MiB rejects: such a file is judged by its first bytes, and
   // one that holds text is not checked.
   if (st.size > 4 * 1024 * 1024) {
-    const r = await $.process.run(['head', '-c', '8192', path], { timeoutMs: 5_000 })
-    return r.exitCode === 0 && String(r.stdout).includes('\0') ? false : null
+    const r = await $.process.run(['head', '-c', '80', path], { timeoutMs: 5_000 })
+    return r.exitCode === 0 && scriptText(String(r.stdout)) === false ? false : null
   }
-  const t = String(await $.fs.read(path))
-  return t.includes('\0') ? false : t
+  return scriptText(String(await $.fs.read(path)))
 }
 
 async function save($: any, req: SecretRequest): Promise<string | undefined> {

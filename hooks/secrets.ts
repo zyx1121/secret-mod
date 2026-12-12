@@ -502,7 +502,39 @@ const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
 // (`cat f | sh`).
 // `moved` is true when a `cd` in the line may have moved the shell away from
 // the directory the path is read under: the file cannot be checked.
-export type Files = (path: string, run: boolean, moved?: boolean) => string | false | null | undefined
+// `script` is true for a path a script file names, not the line itself.
+// Inside a script file a path the guard cannot resolve (a variable, a
+// substitution, a glob, a missing file, a relative path after a `cd`, in the
+// script or on the line before it) is skipped, not denied: the model writes
+// the line, not the repo's build scripts, and masking is the backstop.
+export type Files = ((path: string, run: boolean, moved?: boolean, script?: boolean) => string | false | null | undefined) & { script?: true; moved?: boolean; chain?: Set<string> }
+
+// The `files` a script's own text is judged with. `chain` holds the texts
+// being judged, so a script that names itself (`configure` mentions
+// `configure`) is judged once, not again and again up to the depth limit.
+const inScript = (files: Files, moved: boolean, text: string): Files =>
+  Object.assign((p: string, r: boolean, m?: boolean) => files(p, r, m, true), {
+    script: true as const,
+    moved: moved || files.moved === true,
+    chain: new Set([...(files.chain ?? []), text]),
+  })
+
+// A path that names no fixed file: a variable, a substitution or a glob.
+const UNRESOLVED = /[$`*?[\]{}]/
+
+// What the shell runs of a file: false when it refuses it as a binary (an ELF
+// or Mach-O magic, or a NUL before the first newline in the first 80 bytes, as
+// bash checks), otherwise the text with any NUL removed, since bash skips them.
+// A Mach-O magic reads as U+FFFD in UTF-8 text, but its header holds a NUL in
+// its first bytes, before any newline, so the NUL rule refuses it as well.
+export function scriptText(raw: string): string | false {
+  if (/^(\x7fELF|\xfe\xed\xfa[\xce\xcf]|[\xce\xcf]\xfa\xed\xfe|\xca\xfe\xba\xbe)/.test(raw)) return false
+  const head = raw.slice(0, 80)
+  const nul = head.indexOf('\0')
+  const nl = head.indexOf('\n')
+  if (nul >= 0 && (nl < 0 || nul < nl)) return false
+  return raw.replaceAll('\0', '')
+}
 
 const SHELL_OPT_ARG = new Set(['-o', '+o', '-O', '+O'])
 const SHELL_FILE_OPTS = new Set(['--rcfile', '--init-file'])
@@ -590,17 +622,19 @@ function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
   }
   // A shell on stdin may read a file named anywhere in the line, so any `cd`
   // counts there; a script named by its path moves only after a `cd` before it.
-  const anyMove = cmds.some(isMove)
-  let moves = false
+  const lenient = files.script === true
+  const relative = (p: string) => !p.startsWith('/') && !p.startsWith('~')
+  const anyMove = files.moved === true || cmds.some(isMove)
+  let moves = files.moved === true
   const judge = (p: string, run: boolean, exec = false): boolean => {
-    if (moves && !p.startsWith('/') && !p.startsWith('~')) return files(p, run, true), true
+    if (lenient && (UNRESOLVED.test(p) || (moves && relative(p)))) return false
+    if (moves && relative(p)) return files(p, run, true), true
     const t = files(p, run)
-    if (t === null || (run && t === undefined)) return true
-    if (typeof t !== 'string' || (exec && otherInterpreter(t))) return false
-    return readsKeychain(t, depth + 1, files)
+    if (t === null || (run && t === undefined)) return !(lenient && t === undefined)
+    if (typeof t !== 'string' || (exec && otherInterpreter(t)) || files.chain?.has(t)) return false
+    return readsKeychain(t, depth + 1, inScript(files, moves, t))
   }
   for (const [i, c] of cmds.entries()) {
-    moves = cmds.slice(0, i).some(isMove)
     const { paths, stdin, exec } = runsFiles(c)
     if (paths.some(p => judge(p, true)) || (exec !== undefined && judge(exec, true, true))) return true
     // A shell that reads stdin may get any file another command of the line
@@ -611,10 +645,14 @@ function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
         const at = program(o)
         for (const [k, w] of o.entries()) {
           if (k === at || k < at || /^-/.test(w) || /^\d*>/.test(w)) continue
-          const t = anyMove ? files(w, false, true) : files(w.replace(/^\d*</, ''), false)
-          if (t === null || (typeof t === 'string' && readsKeychain(t, depth + 1, files))) return true
+          const p = w.replace(/^\d*</, '')
+          if (lenient && (UNRESOLVED.test(p) || (anyMove && relative(p)))) continue
+          const t = anyMove && !lenient ? files(w, false, true) : files(p, false)
+          if (t === null || (typeof t === 'string' && !files.chain?.has(t) && readsKeychain(t, depth + 1, inScript(files, anyMove, t)))) return true
         }
       }
+    // A `cd` moves the shell for the commands after it.
+    if (isMove(c)) moves = true
   }
   return false
 }
@@ -624,8 +662,9 @@ function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
 function cmdReads(words: Cmd, depth: number, files?: Files): boolean {
   // Past the nesting limit a command is not judged, so it is denied, as
   // readsKeychain does: `git bisect run` or `docker run img` nested deeper
-  // must not fall back to treating git or the container as a reader.
-  if (depth > 4) return true
+  // must not fall back to treating git or the container as a reader. Inside a
+  // script file it is skipped instead, like a path that cannot be resolved.
+  if (depth > 4) return files?.script !== true
   const flags = words.filter(a => /^-[a-zA-Z]+$/.test(a))
   if (words.some(w => /^find-(generic|internet)-password$/.test(w)) && flags.some(f => /[wg]/.test(f))) return true
   if (words.includes('dump-keychain') && flags.some(f => f.includes('d'))) return true
@@ -727,7 +766,7 @@ export function writesFile(command: string): boolean {
 const STEERS = /(^|[^A-Za-z0-9_${])(GIT_\w*|SOPS_\w*|PYTHON\w*|LD_\w*|DYLD_\w*|XDG_\w*|SSH_ASKPASS|PATH|HOME|EDITOR|VISUAL|PAGER)\b/
 
 export function readsKeychain(command: string, depth = 0, files?: Files): boolean {
-  if (depth > 4) return true
+  if (depth > 4) return files?.script !== true
   if (depth === 0 && STEERS.test(command) && writesFile(command)) return true
   const { cmds, subs, bodies } = parse(command)
   return (
@@ -768,18 +807,30 @@ export async function scriptsDenied(command: string, read: (path: string) => Pro
   for (let round = 0; round < 8; round++) {
     const missing = new Set<string>()
     const runs = new Set<string>()
+    // Every script judged, nested ones included: one may rewrite a file the
+    // line runs.
+    const scripts = new Set<string>()
     let moved = false
-    const files: Files = (p, run, m) => {
+    let unread = false
+    const files: Files = (p, run, m, script) => {
       if (m) {
         moved = true
         return null
       }
       if (!known.has(p)) {
+        // Inside a script the reads are best effort within the budget of 64
+        // files, like any path the guard cannot resolve there (see Files); a
+        // word a shell on stdin may read gets the first half only, so the
+        // files the script runs keep the rest.
+        if (script && known.size + missing.size >= (run ? 64 : 32)) return false
         missing.add(p)
         return false
       }
       const t = known.get(p)
-      if (typeof t === 'string' || t === null || (run && t === undefined)) runs.add(p)
+      // A name a script repeats is not checked for a rewrite (see Files).
+      if (!script && (typeof t === 'string' || t === null || (run && t === undefined))) runs.add(p)
+      if (run && typeof t === 'string') scripts.add(p)
+      if (script && t === null) unread = true
       return t
     }
     const denied = bashDenied(command, c => readsKeychain(c, 0, files))
@@ -789,10 +840,10 @@ export async function scriptsDenied(command: string, read: (path: string) => Pro
       ;[...missing].forEach((p, i) => known.set(p, got[i]))
       continue
     }
-    if (moved) return 'unchecked'
+    if (moved || unread) return 'unchecked'
     for (const p of runs) {
       if (typeof known.get(p) !== 'string') return 'unchecked'
-      const texts = [command, ...[...runs].filter(o => o !== p).map(o => known.get(o)).filter(t => typeof t === 'string')]
+      const texts = [command, ...[...scripts].filter(o => o !== p).map(o => known.get(o)).filter(t => typeof t === 'string')]
       if (texts.reduce((n, t) => n + mentions(t, base(p)), 0) > 1) return 'unchecked'
     }
     return denied ? 'reads' : undefined

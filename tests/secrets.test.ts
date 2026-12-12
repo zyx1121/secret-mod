@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { bashDenied, envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, scriptsDenied, toHex, variants, writesFile } from '../hooks/secrets'
+import { bashDenied, envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, scriptsDenied, scriptText, toHex, variants, writesFile } from '../hooks/secrets'
 
 describe('secrets', () => {
   test('names map to env vars', async () => {
@@ -489,6 +489,72 @@ describe('secrets', () => {
       'cd sub && bash /abs/ok.sh 2>/dev/null || true',
       'bash build.sh && cd /tmp',
     ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+  })
+
+  test('inside a script file a path the guard cannot resolve is skipped', async () => {
+    const disk: Record<string, string | null> = {
+      './configure': 'srcdir=`dirname "$0"`\n. "$srcdir/config.sub"\nbash ./missing-helper.sh\nexec $CONFIG_SHELL "$0"\n',
+      './gradlew': 'APP_HOME=$(cd "${0%/*}" && pwd -P)\nexec "$JAVACMD" -classpath "$APP_HOME/lib/*.jar" "$@"\n',
+      '/abs/gradlew': 'APP_HOME=$(cd "${0%/*}" && pwd -P)\nexec "$JAVACMD" "$@"\n',
+      './scripts/test.sh': 'DIR="$(cd "$(dirname "$0")" && pwd)"\nsource "$DIR/lib.sh"\ncd sub && bash dump.sh\n',
+      './regen.sh': 'cp tpl.sh helper.sh\nbash helper.sh\n',
+      'helper.sh': 'echo hi\n',
+      'dump.sh': 'sops -d kilo.enc.json\n',
+      '/abs/outer.sh': 'bash dump.sh\n',
+      '/abs/direct.sh': 'echo start\nbash dump.sh\n',
+      '/abs/big.sh': 'bash big.sh\n',
+      'big.sh': null,
+      '/abs/pipe.sh': 'cat "$F" | sh\n',
+      '/abs/a.sh': 'bash /abs/c.sh\n',
+      '/abs/c.sh': 'cp tpl.sh helper.sh\n',
+      './self': "printf '' | sh\necho self done\n",
+      'self': "printf '' | sh\necho self done\n",
+      // From an autoconf configure: the backquote in the comment nests past the limit.
+      './deep.sh': [
+        "# There might be people who depend on the old broken behavior: `$host'",
+        'See \\`config.log\' for more details" "$LINENO" 5; }',
+        '{ { $as_echo "$as_me:${as_lineno-$LINENO}: error: in \\`$ac_pwd\':" >&5',
+        '$as_echo "$as_me: error: in \\`$ac_pwd\':" >&2;}',
+        'as_fn_error 77 "C compiler cannot create executables',
+        'See \\`config.log\' for more details" "$LINENO" 5; }',
+        'eval ac_try_echo="\\"\\$as_me:${as_lineno-$LINENO}: $ac_try_echo\\""',
+        '  (eval "$ac_link") 2>&5',
+      ].join('\n'),
+      './words.sh': `printf '' | sh\necho ${Array.from({ length: 100 }, (_, i) => `w${i}`).join(' ')}\n`,
+    }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*]/.test(p) ? null : undefined)
+    for (const c of [
+      './configure --prefix=/usr',
+      './gradlew build',
+      '/abs/gradlew build',
+      './scripts/test.sh',
+      './regen.sh',
+      'cd sub && bash /abs/outer.sh',
+      'bash /abs/pipe.sh',
+      './self',
+      './deep.sh',
+      './words.sh',
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+    // What a script names literally is still judged, and an unreadable file denied.
+    expect(await scriptsDenied('bash /abs/direct.sh', read)).toBe('reads')
+    expect(await scriptsDenied('bash /abs/big.sh', read)).toBe('unchecked')
+    // A nested script that names a file the line runs may rewrite it first.
+    expect(await scriptsDenied('bash /abs/a.sh; bash helper.sh', read)).toBe('unchecked')
+    // The line itself stays fail-closed.
+    expect(await scriptsDenied('bash $DIR/x.sh', read)).toBe('unchecked')
+    expect(await scriptsDenied('cd sub && bash dump.sh', read)).toBe('unchecked')
+  })
+
+  test('a NUL byte does not hide a script', async () => {
+    expect(scriptText('sops -d kilo.enc.json\n\0')).toBe('sops -d kilo.enc.json\n')
+    expect(scriptText('echo a\0b\n')).toBe(false)
+    expect(scriptText('\x7fELF\x02\x01\x01')).toBe(false)
+    expect(scriptText('\xcf\xfa\xed\xfe')).toBe(false)
+    expect(scriptText('echo ok\n')).toBe('echo ok\n')
+    const disk: Record<string, string> = { 'nul.sh': 'sops -d kilo.enc.json\n\0', './nul.sh': 'sops -d kilo.enc.json\n\0' }
+    const read = async (p: string) => (p in disk ? scriptText(disk[p]!) : undefined)
+    for (const c of ['bash nul.sh', './nul.sh', 'source nul.sh', 'cat nul.sh | sh'])
+      expect(await scriptsDenied(c, read)).toBe('reads')
   })
 
   test('a script reader that throws leaves the file unchecked', async () => {
