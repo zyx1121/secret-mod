@@ -494,9 +494,134 @@ const ASSIGNERS = new Set(['export', 'declare', 'typeset', 'readonly', 'local', 
 const GIT_CONFIG_ENV = /^(GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_[A-Za-z0-9_]*|GIT_CONFIG_VALUE_[A-Za-z0-9_]*)(=|$)/
 const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
 
+// What the guard knows of a file a command runs: its text, `false` for a file
+// that holds no script (a binary, a directory), `undefined` for no such file,
+// or `null` when it cannot be read (too large, or named through a variable or
+// a glob). `run` is true for a file the command runs by its path (`bash f`,
+// `source f`, `./f`), false for a file that may reach a shell on its stdin
+// (`cat f | sh`).
+// `moved` is true when a `cd` in the line may have moved the shell away from
+// the directory the path is read under: the file cannot be checked.
+export type Files = (path: string, run: boolean, moved?: boolean) => string | false | null | undefined
+
+const SHELL_OPT_ARG = new Set(['-o', '+o', '-O', '+O'])
+const SHELL_FILE_OPTS = new Set(['--rcfile', '--init-file'])
+const INPUT = /^\d*<$/
+const INPUT_AT = /^\d*<([^<&(].*)$/
+const MOVES = new Set(['cd', 'pushd', 'popd'])
+
+// The script files one command runs, whether a shell reads its script from
+// stdin, and the file it runs as a program (`./f`), which runs as a shell
+// script only when its `#!` line names no other interpreter. The tools the
+// guard judges by name keep their rules: their own file (`./bin/kilo-secrets
+// list`) is not read.
+function runsFiles(words: Cmd): { paths: string[]; stdin: boolean; exec?: string } {
+  const none = { paths: [], stdin: false }
+  const at = program(words)
+  if (at < 0) return none
+  const prog = words[at]!
+  const b = base(prog)
+  const args = words.slice(at + 1)
+  if (SHELLS.has(b)) {
+    // A redirect gives the shell its script on stdin: from a file, which is
+    // read, from the stdin of the line, or from /dev/null, which runs nothing.
+    const paths: string[] = []
+    let piped = false
+    const input = (p: string) => {
+      if (/^\/dev\/(stdin|fd\/0)$/.test(p)) piped = true
+      else if (p !== '/dev/null') paths.push(p)
+    }
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!
+      if (INPUT.test(a)) {
+        if (i + 1 < args.length) input(args[++i]!)
+        continue
+      }
+      const m = a.match(INPUT_AT)
+      if (m) input(m[1]!)
+    }
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!
+      // -c runs the next word, judged as a line; -s reads stdin and takes the
+      // words after it as arguments.
+      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) return { paths, stdin: false }
+      if (/^-[a-zA-Z]*s[a-zA-Z]*$/.test(a)) break
+      if (SHELL_FILE_OPTS.has(a)) {
+        if (i + 1 < args.length) paths.push(args[++i]!)
+        continue
+      }
+      if (SHELL_OPT_ARG.has(a) || INPUT.test(a)) {
+        i++
+        continue
+      }
+      if (INPUT_AT.test(a) || /^\d*>/.test(a)) continue
+      if (a === '--') {
+        if (i + 1 < args.length) return { paths: [...paths, args[i + 1]!], stdin: false }
+        break
+      }
+      if (/^[-+]/.test(a)) continue
+      return { paths: [...paths, a], stdin: false }
+    }
+    // No script named: the shell reads one from stdin, or from a redirect.
+    return { paths, stdin: piped || paths.length === 0 }
+  }
+  if (b === 'source' || b === '.') return { paths: args.length ? [args[0]!] : [], stdin: false }
+  if (prog.includes('/') && !FILE_TOOLS.has(b) && b !== 'security') return { paths: [], stdin: false, exec: prog }
+  return none
+}
+
+// A `#!` line that names an interpreter other than a shell (`node`, `python`):
+// such a file is not judged as shell. A file without one runs as sh.
+function otherInterpreter(text: string): boolean {
+  const m = text.match(/^#!\s*(\S+)(?:[ \t]+(\S+))?/)
+  if (!m) return false
+  const name = base(m[1]!) === 'env' && m[2] ? base(m[2]) : base(m[1]!)
+  return !SHELLS.has(name)
+}
+
+// Script files of the line are judged as lines of their own. A file that runs
+// and cannot be read is denied: it cannot be checked. After a `cd` in the line
+// a relative path may name another file than the one read, so it is denied too
+// (a loop that runs the `cd` first on a later pass is not seen).
+function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
+  const isMove = (c: Cmd) => {
+    const at = program(c)
+    return at >= 0 && MOVES.has(base(c[at]!))
+  }
+  // A shell on stdin may read a file named anywhere in the line, so any `cd`
+  // counts there; a script named by its path moves only after a `cd` before it.
+  const anyMove = cmds.some(isMove)
+  let moves = false
+  const judge = (p: string, run: boolean, exec = false): boolean => {
+    if (moves && !p.startsWith('/') && !p.startsWith('~')) return files(p, run, true), true
+    const t = files(p, run)
+    if (t === null || (run && t === undefined)) return true
+    if (typeof t !== 'string' || (exec && otherInterpreter(t))) return false
+    return readsKeychain(t, depth + 1, files)
+  }
+  for (const [i, c] of cmds.entries()) {
+    moves = cmds.slice(0, i).some(isMove)
+    const { paths, stdin, exec } = runsFiles(c)
+    if (paths.some(p => judge(p, true)) || (exec !== undefined && judge(exec, true, true))) return true
+    // A shell that reads stdin may get any file another command of the line
+    // names: each word that names a file is judged, flags and programs aside.
+    if (stdin)
+      for (const [j, o] of cmds.entries()) {
+        if (j === i) continue
+        const at = program(o)
+        for (const [k, w] of o.entries()) {
+          if (k === at || k < at || /^-/.test(w) || /^\d*>/.test(w)) continue
+          const t = anyMove ? files(w, false, true) : files(w.replace(/^\d*</, ''), false)
+          if (t === null || (typeof t === 'string' && readsKeychain(t, depth + 1, files))) return true
+        }
+      }
+  }
+  return false
+}
+
 // Judged by the words, not by the program name, so a wrapper with options
 // (`env -i`, `sudo -u x`) or a program held in a variable is still caught.
-function cmdReads(words: Cmd, depth: number): boolean {
+function cmdReads(words: Cmd, depth: number, files?: Files): boolean {
   // Past the nesting limit a command is not judged, so it is denied, as
   // readsKeychain does: `git bisect run` or `docker run img` nested deeper
   // must not fall back to treating git or the container as a reader.
@@ -528,15 +653,15 @@ function cmdReads(words: Cmd, depth: number): boolean {
   }
   if (prog === 'git') {
     const { scripts, tails, deny } = gitRuns(words, at2)
-    if (deny || scripts.some(s => readsKeychain(s, depth + 1)) || tails.some(t => cmdReads(t, depth + 1))) return true
+    if (deny || scripts.some(s => readsKeychain(s, depth + 1, files)) || tails.some(t => cmdReads(t, depth + 1, files))) return true
   }
   // A container runs the command after the image (or the container of `exec`)
   // like any wrapper, so that command is judged on its own.
   if (CONTAINERS.has(prog)) {
     const c = containerCmd(words, at2)
-    if (c && c.cmd.length > 0 && cmdReads(c.cmd, depth + 1)) return true
-    if (c && c.scripts.some(s => readsKeychain(s, depth + 1))) return true
-    if (c && c.argvs.some(a => a.length > 0 && cmdReads(a, depth + 1))) return true
+    if (c && c.cmd.length > 0 && cmdReads(c.cmd, depth + 1, files)) return true
+    if (c && c.scripts.some(s => readsKeychain(s, depth + 1, files))) return true
+    if (c && c.argvs.some(a => a.length > 0 && cmdReads(a, depth + 1, files))) return true
   }
   if (!READERS.has(prog)) {
     for (let i = 0; i < words.length; i++) {
@@ -564,7 +689,7 @@ function cmdReads(words: Cmd, depth: number): boolean {
     }
     // An argument that holds a whole command (`env -S "…"`, `script -c "…"`,
     // `watch "…"`) is judged as one.
-    for (const w of words) if (/\s/.test(w) && readsKeychain(w, depth + 1)) return true
+    for (const w of words) if (/\s/.test(w) && readsKeychain(w, depth + 1, files)) return true
   }
   // The age identity file opens every secret. Programs that only look at the
   // file's name or mode, and change nothing, may take its path; masking covers the other routes.
@@ -574,7 +699,7 @@ function cmdReads(words: Cmd, depth: number): boolean {
       const rest = words.slice(i + 1)
       const c = rest.findIndex(a => /^-[a-z]*c[a-z]*$/.test(a))
       const script = base(words[i]!) === 'eval' ? rest.join(' ') : c >= 0 ? rest[c + 1] : undefined
-      if (script !== undefined && readsKeychain(script, depth + 1)) return true
+      if (script !== undefined && readsKeychain(script, depth + 1, files)) return true
     }
   }
   return false
@@ -601,15 +726,16 @@ export function writesFile(command: string): boolean {
 // Reading one (`$HOME`, `${PATH}`) is fine.
 const STEERS = /(^|[^A-Za-z0-9_${])(GIT_\w*|SOPS_\w*|PYTHON\w*|LD_\w*|DYLD_\w*|XDG_\w*|SSH_ASKPASS|PATH|HOME|EDITOR|VISUAL|PAGER)\b/
 
-export function readsKeychain(command: string, depth = 0): boolean {
+export function readsKeychain(command: string, depth = 0, files?: Files): boolean {
   if (depth > 4) return true
   if (depth === 0 && STEERS.test(command) && writesFile(command)) return true
   const { cmds, subs, bodies } = parse(command)
   return (
-    cmds.some(c => cmdReads(c, depth)) ||
-    subs.some(s => readsKeychain(s, depth + 1)) ||
+    (files !== undefined && scriptsRead(cmds, depth, files)) ||
+    cmds.some(c => cmdReads(c, depth, files)) ||
+    subs.some(s => readsKeychain(s, depth + 1, files)) ||
     // A heredoc is data unless its consumer is a shell, which runs it.
-    bodies.some(b => b.cmd.some(w => SHELLS.has(base(w))) && readsKeychain(b.body, depth + 1))
+    bodies.some(b => b.cmd.some(w => SHELLS.has(base(w))) && readsKeychain(b.body, depth + 1, files))
   )
 }
 
@@ -621,4 +747,55 @@ export function bashDenied(command: string, judge: (c: string) => boolean = read
   } catch {
     return true
   }
+}
+
+// How many times a file's name stands as a word, or the last part of a path,
+// in a text.
+function mentions(text: string, name: string): number {
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return [...text.matchAll(new RegExp(`(?<![A-Za-z0-9_.-])${n}(?![A-Za-z0-9_.-])`, 'g'))].length
+}
+
+// The Bash guard for the script files a line runs, as the hook calls it:
+// `reads` when a script would print a value, `unchecked` when a script cannot
+// be checked, undefined when the line may run. `read` reads a file the way the
+// shell would find it; it is asked for each file the judgment needs, in rounds,
+// so the files a script runs are read as well. A script whose name the line or
+// another script names again may be rewritten before it runs (`cp x f.sh;
+// bash f.sh`), so it counts as unchecked.
+export async function scriptsDenied(command: string, read: (path: string) => Promise<string | false | null | undefined>): Promise<'reads' | 'unchecked' | undefined> {
+  const known = new Map<string, string | false | null | undefined>()
+  for (let round = 0; round < 8; round++) {
+    const missing = new Set<string>()
+    const runs = new Set<string>()
+    let moved = false
+    const files: Files = (p, run, m) => {
+      if (m) {
+        moved = true
+        return null
+      }
+      if (!known.has(p)) {
+        missing.add(p)
+        return false
+      }
+      const t = known.get(p)
+      if (typeof t === 'string' || t === null || (run && t === undefined)) runs.add(p)
+      return t
+    }
+    const denied = bashDenied(command, c => readsKeychain(c, 0, files))
+    if (missing.size > 0) {
+      if (known.size + missing.size > 64) return 'unchecked'
+      const got = await Promise.all([...missing].map(p => read(p).catch(() => null)))
+      ;[...missing].forEach((p, i) => known.set(p, got[i]))
+      continue
+    }
+    if (moved) return 'unchecked'
+    for (const p of runs) {
+      if (typeof known.get(p) !== 'string') return 'unchecked'
+      const texts = [command, ...[...runs].filter(o => o !== p).map(o => known.get(o)).filter(t => typeof t === 'string')]
+      if (texts.reduce((n, t) => n + mentions(t, base(p)), 0) > 1) return 'unchecked'
+    }
+    return denied ? 'reads' : undefined
+  }
+  return 'unchecked'
 }

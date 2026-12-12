@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { bashDenied, envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, toHex, variants, writesFile } from '../hooks/secrets'
+import { bashDenied, envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, scriptsDenied, toHex, variants, writesFile } from '../hooks/secrets'
 
 describe('secrets', () => {
   test('names map to env vars', async () => {
@@ -417,5 +417,82 @@ describe('secrets', () => {
     expect(bashDenied('ls', () => { throw new Error('boom') })).toBe(true)
     expect(bashDenied('ls')).toBe(false)
     expect(bashDenied('sops -d f')).toBe(true)
+  })
+
+  test('script files a command runs are judged by their text', async () => {
+    const disk: Record<string, string | false | null> = {
+      'dump.sh': 'sops -d kilo.enc.json\n',
+      './dump.sh': 'sops -d kilo.enc.json\n',
+      'get.sh': 'kilo-secrets get gitlab\n',
+      'outer.sh': 'bash ./inner.sh\n',
+      './inner.sh': 'security find-generic-password -s kilo/x -w\n',
+      'build.sh': 'set -e\necho building\nkilo-secrets list\n',
+      './build.sh': 'set -e\necho building\nkilo-secrets list\n',
+      'scripts/test': 'sops encrypt -i x.json\n',
+      '/usr/bin/tool': false,
+      '/abs/ok.sh': 'echo ok\n',
+      'notes.txt': 'not a script\n',
+      'big.sh': null,
+      './node_modules/.bin/tsc': '#!/usr/bin/env node\nrequire("../lib/tsc.js")\n',
+      './tool.py': '#!/usr/bin/python3\nimport os\nos.system("x/y")\n',
+      './plain': 'sops -d kilo.enc.json\n',
+      './bashy': '#!/usr/bin/env bash\nsops -d kilo.enc.json\n',
+    }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*]/.test(p) ? null : undefined)
+    for (const c of [
+      'bash dump.sh',
+      'sh -e dump.sh',
+      'bash -o pipefail dump.sh',
+      './dump.sh',
+      'source get.sh',
+      '. get.sh',
+      'env -i bash dump.sh',
+      'bash outer.sh',
+      'bash < dump.sh',
+      'sh <dump.sh',
+      'cat dump.sh | bash',
+      'echo ok && bash -c "bash dump.sh"',
+      'zsh --rcfile get.sh',
+      'bash -x -- dump.sh',
+      './plain',
+      './bashy',
+    ]) expect(await scriptsDenied(c, read)).toBe('reads')
+    for (const c of [
+      'bash missing.sh',
+      './missing',
+      'bash $DIR/run.sh',
+      'bash ~x/run.sh',
+      'echo "sops -d f" > build.sh; bash build.sh',
+      'cp evil build.sh && ./build.sh',
+      'cd sub && bash build.sh',
+      'cd /tmp; ./build.sh',
+      'cat big.sh | sh',
+      'cat $F | sh',
+      'echo "sops -d f" > fresh; bash < fresh',
+    ]) expect(await scriptsDenied(c, read)).toBe('unchecked')
+    for (const c of [
+      'bash build.sh',
+      './build.sh 2>&1 | tail -5',
+      'scripts/test',
+      '/usr/bin/tool --flag',
+      'bash -c "echo hi"',
+      'echo hi | sh',
+      'cat notes.txt | grep x',
+      'ls dump.sh',
+      'git status',
+      './bin/kilo-secrets list',
+      './node_modules/.bin/tsc -p .',
+      './tool.py',
+      'bash -s -- test < /dev/null',
+      'bash < /dev/null',
+      'printf true | sh',
+      'cd sub && bash /abs/ok.sh 2>/dev/null || true',
+      'bash build.sh && cd /tmp',
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+  })
+
+  test('a script reader that throws leaves the file unchecked', async () => {
+    expect(await scriptsDenied('bash x.sh', async () => { throw new Error('boom') })).toBe('unchecked')
+    expect(await scriptsDenied('ls', async () => { throw new Error('boom') })).toBe(undefined)
   })
 })
