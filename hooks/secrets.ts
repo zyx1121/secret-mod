@@ -287,17 +287,23 @@ const GIT_GLOBAL_ARGS = new Set(['-c', '-C', '--git-dir', '--work-tree', '--name
 // from the environment, `-c` values (an alias with `!`, core.pager), values
 // written by `git config`, `rebase --exec`, `difftool --extcmd`, the filters of
 // filter-branch, `bisect run` and `submodule foreach`. Each of these is
-// returned so the caller judges it as a command.
-function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[]; deny: boolean } {
+// returned so the caller judges it as a command. `data` holds config values
+// (`-c`, `git config`, the environment), which are often URLs or remote text:
+// they are judged as text, never against local files. `local` holds the
+// commands a local shell runs (`bisect run`, and `submodule foreach` in each
+// submodule's directory), whose script files are read too.
+function gitRuns(words: Cmd, at: number): { scripts: string[]; data: string[]; tails: Cmd[]; local: { cmd: Cmd; moved: boolean }[]; deny: boolean } {
   const scripts: string[] = []
+  const data: string[] = []
   const tails: Cmd[] = []
+  const local: { cmd: Cmd; moved: boolean }[] = []
   const value = (v: string) => v.replace(/^!/, '')
   const env = new Map<string, string>()
   for (const w of words.slice(0, at)) {
     const m = w.match(/^([A-Za-z_][A-Za-z0-9_]*)=([^]*)$/)
     if (m) {
       env.set(m[1]!, m[2]!)
-      scripts.push(value(m[2]!))
+      data.push(value(m[2]!))
     }
   }
   // Aliases set on this line, by lower-case name: shell ones (`alias.x=!…`)
@@ -344,7 +350,7 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[]; den
     if (w === '-c' && i + 1 < words.length) {
       const kv = words[i + 1]!
       const val = kv.slice(kv.indexOf('=') + 1)
-      scripts.push(value(val))
+      data.push(value(val))
       alias(kv, val)
     }
     const ce = w === '--config-env' ? words[i + 1] : w.startsWith('--config-env=') ? w.slice('--config-env='.length) : undefined
@@ -366,7 +372,7 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[]; den
     }
     globals.push(w)
   }
-  if (subAt < 0) return { scripts, tails, deny }
+  if (subAt < 0) return { scripts, data, tails, local, deny }
   const rest = words.slice(subAt + 1)
   // git appends the words after a shell alias to its value and runs the result.
   const run = aliases.get(sub.toLowerCase())
@@ -402,16 +408,22 @@ function gitRuns(words: Cmd, at: number): { scripts: string[]; tails: Cmd[]; den
       }
     }
   }
-  if (sub === 'config') for (const w of rest) if (!w.startsWith('-')) scripts.push(value(w))
-  if (sub === 'bisect' && rest[0] === 'run') tails.push(rest.slice(1))
+  if (sub === 'config') for (const w of rest) if (!w.startsWith('-')) data.push(value(w))
+  if (sub === 'bisect' && rest[0] === 'run') {
+    tails.push(rest.slice(1))
+    local.push({ cmd: rest.slice(1), moved: false })
+  }
   if (sub === 'submodule') {
     const k = rest.indexOf('foreach')
     // Skip only foreach's own options; the command keeps its flags.
     let j = k + 1
     while (k >= 0 && ['--recursive', '--quiet', '-q', '--'].includes(rest[j]!)) j++
-    if (k >= 0) tails.push(rest.slice(j))
+    if (k >= 0) {
+      tails.push(rest.slice(j))
+      local.push({ cmd: rest.slice(j), moved: true })
+    }
   }
-  return { scripts, tails, deny }
+  return { scripts, data, tails, local, deny }
 }
 
 // Options of `docker run/exec/create` that take the next word as their value
@@ -507,7 +519,14 @@ const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
 // substitution, a glob, a missing file, a relative path after a `cd`, in the
 // script or on the line before it) is skipped, not denied: the model writes
 // the line, not the repo's build scripts, and masking is the backstop.
-export type Files = ((path: string, run: boolean, moved?: boolean, script?: boolean) => string | false | null | undefined) & { script?: true; moved?: boolean; chain?: Set<string> }
+export type Files = ((path: string, run: boolean, moved?: boolean, script?: boolean) => string | false | null | undefined) & { script?: true; text?: true; moved?: boolean; chain?: Set<string> }
+
+// Text that may be remote or data (`ssh host "…"`, a git config value, a
+// container command) is judged by its words only, not against local files.
+// Inside a script file it keeps the script's leniency (nesting past the limit
+// is skipped), so it gets a reader that names no file instead of none.
+const TEXT_IN_SCRIPT: Files = Object.assign(() => undefined, { script: true as const, text: true as const })
+const asText = (files?: Files): Files | undefined => (files?.script ? TEXT_IN_SCRIPT : undefined)
 
 // The `files` a script's own text is judged with. `chain` holds the texts
 // being judged, so a script that names itself (`configure` mentions
@@ -522,17 +541,15 @@ const inScript = (files: Files, moved: boolean, text: string): Files =>
 // A path that names no fixed file: a variable, a substitution or a glob.
 const UNRESOLVED = /[$`*?[\]{}]/
 
-// What the shell runs of a file: false when it refuses it as a binary (an ELF
-// or Mach-O magic, or a NUL before the first newline in the first 80 bytes, as
-// bash checks), otherwise the text with any NUL removed, since bash skips them.
-// A Mach-O magic reads as U+FFFD in UTF-8 text, but its header holds a NUL in
-// its first bytes, before any newline, so the NUL rule refuses it as well.
+// What a shell runs of a file: false for a binary (an ELF, Mach-O or fat
+// magic), otherwise the text with any NUL removed. bash refuses a file with a
+// NUL before its first newline, but dash (`sh` on Linux), `source` and a shell
+// on stdin run it, and the guard cannot tell which shell `sh` is, so only the
+// magic counts. UTF-8 decoding turns Mach-O and fat magics into U+FFFD, so a
+// text that starts with U+FFFD and holds a NUL in its first 8 bytes counts too.
 export function scriptText(raw: string): string | false {
   if (/^(\x7fELF|\xfe\xed\xfa[\xce\xcf]|[\xce\xcf]\xfa\xed\xfe|\xca\xfe\xba\xbe)/.test(raw)) return false
-  const head = raw.slice(0, 80)
-  const nul = head.indexOf('\0')
-  const nl = head.indexOf('\n')
-  if (nul >= 0 && (nl < 0 || nul < nl)) return false
+  if (raw.startsWith('\uFFFD') && raw.slice(0, 8).includes('\0')) return false
   return raw.replaceAll('\0', '')
 }
 
@@ -541,6 +558,55 @@ const SHELL_FILE_OPTS = new Set(['--rcfile', '--init-file'])
 const INPUT = /^\d*<$/
 const INPUT_AT = /^\d*<([^<&(].*)$/
 const MOVES = new Set(['cd', 'pushd', 'popd'])
+// Words that open a compound command (`if true; then bash f; fi`, `{ bash f; }`,
+// `! bash f`, `function f { bash f; }`): the command starts after them.
+const RESERVED = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{'])
+function body(words: Cmd): Cmd {
+  let i = 0
+  while (i < words.length) {
+    const w = words[i]!
+    if (RESERVED.has(w)) i++
+    else if (w === 'function') i += 2
+    else if (/^[A-Za-z_][\w.-]*\(\)$/.test(w)) i++
+    else break
+  }
+  return words.slice(i)
+}
+
+// Commands that a program on the line runs through a local shell or directly:
+// `git bisect run`, `git submodule foreach` (in each submodule), `find -exec`
+// and `-ok` (`-execdir` and `-okdir` in each file's directory), and `watch`.
+// git and watch join the words and hand them to a shell, so they are parsed
+// as a line. `moved` is true when the command runs in another directory.
+function runTails(words: Cmd): { cmds: Cmd[]; moved: boolean }[] {
+  const w = body(words)
+  const at = program(w)
+  if (at < 0) return []
+  const b = base(w[at]!)
+  const rest = w.slice(at + 1)
+  if (b === 'git') return gitRuns(w, at).local.map(l => ({ cmds: parse(l.cmd.join(' ')).cmds, moved: l.moved }))
+  if (b === 'watch') {
+    // `-x` runs the words directly, with no shell.
+    let k = 0
+    let exec = false
+    for (; k < rest.length && rest[k]!.startsWith('-'); k++) {
+      if (rest[k] === '--exec' || /^-[a-zA-Z]*x/.test(rest[k]!)) exec = true
+      if (['-n', '--interval', '-q', '--equexit'].includes(rest[k]!)) k++
+    }
+    return k < rest.length ? [{ cmds: exec ? [rest.slice(k)] : parse(rest.slice(k).join(' ')).cmds, moved: false }] : []
+  }
+  const out: { cmds: Cmd[]; moved: boolean }[] = []
+  if (b === 'find')
+    for (let i = 0; i < rest.length; i++) {
+      const o = rest[i]!
+      if (!['-exec', '-execdir', '-ok', '-okdir'].includes(o)) continue
+      let j = i + 1
+      while (j < rest.length && rest[j] !== ';' && rest[j] !== '+') j++
+      out.push({ cmds: [rest.slice(i + 1, j)], moved: o.endsWith('dir') })
+      i = j
+    }
+  return out
+}
 
 // The script files one command runs, whether a shell reads its script from
 // stdin, and the file it runs as a program (`./f`), which runs as a shell
@@ -549,6 +615,7 @@ const MOVES = new Set(['cd', 'pushd', 'popd'])
 // list`) is not read.
 function runsFiles(words: Cmd): { paths: string[]; stdin: boolean; exec?: string } {
   const none = { paths: [], stdin: false }
+  words = body(words)
   const at = program(words)
   if (at < 0) return none
   const prog = words[at]!
@@ -616,9 +683,11 @@ function otherInterpreter(text: string): boolean {
 // a relative path may name another file than the one read, so it is denied too
 // (a loop that runs the `cd` first on a later pass is not seen).
 function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
+  if (depth > 4) return files.script !== true
   const isMove = (c: Cmd) => {
-    const at = program(c)
-    return at >= 0 && MOVES.has(base(c[at]!))
+    const b = body(c)
+    const at = program(b)
+    return at >= 0 && MOVES.has(base(b[at]!))
   }
   // A shell on stdin may read a file named anywhere in the line, so any `cd`
   // counts there; a script named by its path moves only after a `cd` before it.
@@ -637,6 +706,9 @@ function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
   for (const [i, c] of cmds.entries()) {
     const { paths, stdin, exec } = runsFiles(c)
     if (paths.some(p => judge(p, true)) || (exec !== undefined && judge(exec, true, true))) return true
+    // A command a program runs is judged like a line of its own, after a `cd`
+    // when it runs in another directory.
+    for (const t of runTails(c)) if (scriptsRead(moves || t.moved ? [['cd'], ...t.cmds] : t.cmds, depth + 1, files)) return true
     // A shell that reads stdin may get any file another command of the line
     // names: each word that names a file is judged, flags and programs aside.
     if (stdin)
@@ -691,16 +763,17 @@ function cmdReads(words: Cmd, depth: number, files?: Files): boolean {
     if (scope.some(w => GIT_CONFIG_ENV.test(w))) return true
   }
   if (prog === 'git') {
-    const { scripts, tails, deny } = gitRuns(words, at2)
-    if (deny || scripts.some(s => readsKeychain(s, depth + 1, files)) || tails.some(t => cmdReads(t, depth + 1, files))) return true
+    const { scripts, data, tails, deny } = gitRuns(words, at2)
+    if (deny || scripts.some(s => readsKeychain(s, depth + 1, files)) || data.some(s => readsKeychain(s, depth + 1, asText(files))) || tails.some(t => cmdReads(t, depth + 1, files))) return true
   }
   // A container runs the command after the image (or the container of `exec`)
-  // like any wrapper, so that command is judged on its own.
+  // like any wrapper, so that command is judged on its own. It runs inside the
+  // container, so it is judged as text, not against local files.
   if (CONTAINERS.has(prog)) {
     const c = containerCmd(words, at2)
-    if (c && c.cmd.length > 0 && cmdReads(c.cmd, depth + 1, files)) return true
-    if (c && c.scripts.some(s => readsKeychain(s, depth + 1, files))) return true
-    if (c && c.argvs.some(a => a.length > 0 && cmdReads(a, depth + 1, files))) return true
+    if (c && c.cmd.length > 0 && cmdReads(c.cmd, depth + 1, asText(files))) return true
+    if (c && c.scripts.some(s => readsKeychain(s, depth + 1, asText(files)))) return true
+    if (c && c.argvs.some(a => a.length > 0 && cmdReads(a, depth + 1, asText(files)))) return true
   }
   if (!READERS.has(prog)) {
     for (let i = 0; i < words.length; i++) {
@@ -727,8 +800,9 @@ function cmdReads(words: Cmd, depth: number, files?: Files): boolean {
       if ((tool === 'age' || tool === 'rage') && args.some(a => /^--decrypt(=|$)/.test(a) || /^-[a-zA-Z]{0,3}d[a-zA-Z]{0,3}$/.test(a))) return true
     }
     // An argument that holds a whole command (`env -S "…"`, `script -c "…"`,
-    // `watch "…"`) is judged as one.
-    for (const w of words) if (/\s/.test(w) && readsKeychain(w, depth + 1, files)) return true
+    // `watch "…"`) is judged as one. Such a word may as well be remote text
+    // (`ssh host "…"`) or data, so it is judged as text, not against local files.
+    for (const w of words) if (/\s/.test(w) && readsKeychain(w, depth + 1, asText(files))) return true
   }
   // The age identity file opens every secret. Programs that only look at the
   // file's name or mode, and change nothing, may take its path; masking covers the other routes.
@@ -738,7 +812,8 @@ function cmdReads(words: Cmd, depth: number, files?: Files): boolean {
       const rest = words.slice(i + 1)
       const c = rest.findIndex(a => /^-[a-z]*c[a-z]*$/.test(a))
       const script = base(words[i]!) === 'eval' ? rest.join(' ') : c >= 0 ? rest[c + 1] : undefined
-      if (script !== undefined && readsKeychain(script, depth + 1, files)) return true
+      // A shell in a container runs there: its script is judged as text.
+      if (script !== undefined && readsKeychain(script, depth + 1, CONTAINERS.has(prog) ? asText(files) : files)) return true
     }
   }
   return false
@@ -770,7 +845,7 @@ export function readsKeychain(command: string, depth = 0, files?: Files): boolea
   if (depth === 0 && STEERS.test(command) && writesFile(command)) return true
   const { cmds, subs, bodies } = parse(command)
   return (
-    (files !== undefined && scriptsRead(cmds, depth, files)) ||
+    (files !== undefined && files.text !== true && scriptsRead(cmds, depth, files)) ||
     cmds.some(c => cmdReads(c, depth, files)) ||
     subs.some(s => readsKeychain(s, depth + 1, files)) ||
     // A heredoc is data unless its consumer is a shell, which runs it.

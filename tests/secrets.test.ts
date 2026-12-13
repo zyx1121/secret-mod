@@ -547,14 +547,81 @@ describe('secrets', () => {
 
   test('a NUL byte does not hide a script', async () => {
     expect(scriptText('sops -d kilo.enc.json\n\0')).toBe('sops -d kilo.enc.json\n')
-    expect(scriptText('echo a\0b\n')).toBe(false)
+    expect(scriptText('echo a\0b\n')).toBe('echo ab\n')
+    expect(scriptText('\0\nsops -d kilo.enc.json')).toBe('\nsops -d kilo.enc.json')
+    expect(scriptText('\uFFFD\uFFFD\uFFFD\uFFFD\x07\0\0\x01')).toBe(false)
     expect(scriptText('\x7fELF\x02\x01\x01')).toBe(false)
     expect(scriptText('\xcf\xfa\xed\xfe')).toBe(false)
     expect(scriptText('echo ok\n')).toBe('echo ok\n')
-    const disk: Record<string, string> = { 'nul.sh': 'sops -d kilo.enc.json\n\0', './nul.sh': 'sops -d kilo.enc.json\n\0' }
+    const disk: Record<string, string> = {
+      'nul.sh': 'sops -d kilo.enc.json\n\0', './nul.sh': 'sops -d kilo.enc.json\n\0',
+      'n2.sh': '\0\nsops -d kilo.enc.json', './n2.sh': '\0\nsops -d kilo.enc.json',
+    }
     const read = async (p: string) => (p in disk ? scriptText(disk[p]!) : undefined)
-    for (const c of ['bash nul.sh', './nul.sh', 'source nul.sh', 'cat nul.sh | sh'])
-      expect(await scriptsDenied(c, read)).toBe('reads')
+    for (const c of [
+      'bash nul.sh', './nul.sh', 'source nul.sh', 'cat nul.sh | sh',
+      'sh n2.sh', 'bash n2.sh', 'source n2.sh', '. n2.sh', './n2.sh', 'cat n2.sh | bash', 'sh < n2.sh',
+    ]) expect(await scriptsDenied(c, read)).toBe('reads')
+  })
+
+  test('a compound command or a program that runs a command does not hide a script', async () => {
+    const disk: Record<string, string> = { 'dump.sh': 'sops -d kilo.enc.json\n', './dump.sh': 'sops -d kilo.enc.json\n', './ok.sh': 'echo ok\n', '/abs/dump.sh': 'sops -d kilo.enc.json\n' }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of [
+      'if true; then bash dump.sh; fi',
+      'if bash dump.sh; then echo x; fi',
+      'if false; then :; elif true; then bash dump.sh; fi',
+      'if false; then :; else bash dump.sh; fi',
+      'for i in 1; do bash dump.sh; done',
+      'while true; do bash dump.sh; done',
+      'until false; do bash dump.sh; done',
+      '{ bash dump.sh; }',
+      '! bash dump.sh',
+      'f() { bash dump.sh; }; f',
+      'function f { bash dump.sh; }; f',
+      'git bisect run ./dump.sh',
+      'git bisect run sh -c "bash dump.sh"',
+      'git submodule foreach /abs/dump.sh',
+      'find . -exec bash dump.sh \\;',
+      'find . -ok bash dump.sh \\;',
+      'find . -execdir bash /abs/dump.sh \\;',
+      'watch bash dump.sh',
+      'watch -n 5 "bash dump.sh"',
+    ]) expect(await scriptsDenied(c, read)).toBe('reads')
+    for (const c of [
+      '{ cd sub && bash dump.sh; }',
+      'if cd sub; then bash dump.sh; fi',
+      'git submodule foreach ./dump.sh',
+      'find . -execdir bash dump.sh \\;',
+      'cd sub && git bisect run ./dump.sh',
+    ]) expect(await scriptsDenied(c, read)).toBe('unchecked')
+    for (const c of [
+      'for i in 1 2; do echo $i; done',
+      'if true; then ./ok.sh; fi',
+      'git bisect run ./ok.sh',
+      'find . -name x -exec grep -l y {} +',
+      'watch -n 1 ls',
+      "watch -x echo 'hello; ./missing'",
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+    expect(await scriptsDenied('watch -x bash dump.sh', read)).toBe('reads')
+  })
+
+  test('remote and data text is not checked against local files', async () => {
+    const read = async () => undefined
+    for (const c of [
+      'ssh host "/usr/local/bin/backup.sh --full"',
+      'ssh deploy@10.0.0.5 "cd /srv/app && ./deploy.sh"',
+      'git config remote.origin.url https://example.com/repo.git',
+      'git -c http.proxy=http://proxy:8080 fetch',
+      'npm run build -- --out "dist/a b"',
+      'docker run img sh -c "./entry.sh --x"',
+      'docker run --health-cmd "/bin/check.sh --quick" img',
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+    // What a local shell runs is still read, and the text rules still apply.
+    expect(await scriptsDenied('bash -c "./deploy.sh"', read)).toBe('unchecked')
+    expect(await scriptsDenied('git -c alias.x="!./deploy.sh" x', read)).toBe('unchecked')
+    expect(await scriptsDenied('ssh host "sops -d kilo.enc.json"', read)).toBe('reads')
+    expect(await scriptsDenied('git -c core.pager="sops -d f" log', read)).toBe('reads')
   })
 
   test('a script reader that throws leaves the file unchecked', async () => {
