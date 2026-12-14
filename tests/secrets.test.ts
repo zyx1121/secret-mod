@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { bashDenied, envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, scriptsDenied, scriptText, toHex, variants, writesFile } from '../hooks/secrets'
+import { bashDenied, envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, scriptsDenied, scriptText, toHex, uncommented, variants, writesFile } from '../hooks/secrets'
 
 describe('secrets', () => {
   test('names map to env vars', async () => {
@@ -622,6 +622,58 @@ describe('secrets', () => {
     expect(await scriptsDenied('git -c alias.x="!./deploy.sh" x', read)).toBe('unchecked')
     expect(await scriptsDenied('ssh host "sops -d kilo.enc.json"', read)).toBe('reads')
     expect(await scriptsDenied('git -c core.pager="sops -d f" log', read)).toBe('reads')
+  })
+
+  test('file text handed to a shell through a substitution or xargs is judged', async () => {
+    const disk: Record<string, string> = { 'dump.sh': 'sops -d kilo.enc.json\n', 'names.txt': 'a.txt\nb.txt\n' }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of [
+      'eval "$(cat dump.sh)"',
+      'eval "$(< dump.sh)"',
+      'eval "$(<dump.sh)"',
+      'eval $(cat dump.sh)',
+      'bash -c "$(cat dump.sh)"',
+      'bash -c $(cat dump.sh)',
+      'sh -c "`cat dump.sh`"',
+      'cat dump.sh | xargs -0 bash -c',
+      'xargs -a dump.sh -I{} sh -c {}',
+      'xargs -a dump.sh -I % sh -c %',
+      'xargs --arg-file=dump.sh sh -c',
+    ]) expect(await scriptsDenied(c, read)).toBe('reads')
+    // A substitution after a `cd` may read another file.
+    expect(await scriptsDenied('cd sub && eval "$(cat dump.sh)"', read)).toBe('unchecked')
+    for (const c of [
+      'eval "$(ssh-agent -s)"',
+      'eval $(ssh-agent)',
+      'bash -c "echo $(cat names.txt)"',
+      'xargs -a names.txt -I{} sh -c "wc -l {}"',
+      'cat names.txt | xargs -I{} bash -c "echo {}"',
+      'ls | xargs wc -l',
+      'docker run img sh -c "$(cat dump.sh)"',
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+  })
+
+  test('a name in a comment is not a rewrite', async () => {
+    expect(uncommented('echo a # main.sh\n# main.sh too\necho "#x" \'#y\' a#b ${#v} $\'\\\'#\' \\#z\n')).toBe('echo a \n\necho "#x" \'#y\' a#b ${#v} $\'\\\'#\' \\#z\n')
+    const disk: Record<string, string | null> = {
+      'main.sh': '. ./lib.sh\necho main\n',
+      '/abs/main.sh': '. ./lib.sh\necho main\n',
+      './lib.sh': '# helpers for main.sh\nf() { :; }\n',
+      '~/.bashrc': 'if [ -f /usr/share/bash-completion/bash_completion ]; then\n  . /usr/share/bash-completion/bash_completion\nfi\n',
+      // bash_completion names a data file next to a shell on stdin; that file
+      // names one the guard cannot read.
+      '/usr/share/bash-completion/bash_completion': '# your .bashrc:\nsed -e x /etc/fstab | sh -c ":"\nprintf "" | sh\n',
+      '/etc/fstab': '/swapfile none swap sw 0 0\n',
+      '/swapfile': null,
+      './lib3.sh': "echo \\$'\\' # main3.sh\n",
+      'main3.sh': '. ./lib3.sh\n',
+    }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of ['source ~/.bashrc', 'bash main.sh', 'bash /abs/main.sh', 'bash main.sh # main.sh', 'bash main3.sh']) expect(await scriptsDenied(c, read)).toBe(undefined)
+    // A real writer still counts.
+    expect(await scriptsDenied('cp x main.sh; bash main.sh', read)).toBe('unchecked')
+    // On the line, a file that cannot be read stays fail-closed.
+    expect(await scriptsDenied('cat /swapfile | sh', read)).toBe('unchecked')
   })
 
   test('a script reader that throws leaves the file unchecked', async () => {

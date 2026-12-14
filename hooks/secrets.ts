@@ -519,7 +519,10 @@ const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
 // substitution, a glob, a missing file, a relative path after a `cd`, in the
 // script or on the line before it) is skipped, not denied: the model writes
 // the line, not the repo's build scripts, and masking is the backstop.
-export type Files = ((path: string, run: boolean, moved?: boolean, script?: boolean) => string | false | null | undefined) & { script?: true; text?: true; moved?: boolean; chain?: Set<string> }
+// `guess` is true under the text of a file a script names next to a shell on
+// stdin (`/etc/fstab` in bash_completion): it may be data, so a file it names
+// that cannot be read is skipped too.
+export type Files = ((path: string, run: boolean, moved?: boolean, script?: boolean | 'guess') => string | false | null | undefined) & { script?: true; text?: true; moved?: boolean; chain?: Set<string>; guess?: true }
 
 // Text that may be remote or data (`ssh host "…"`, a git config value, a
 // container command) is judged by its words only, not against local files.
@@ -531,12 +534,15 @@ const asText = (files?: Files): Files | undefined => (files?.script ? TEXT_IN_SC
 // The `files` a script's own text is judged with. `chain` holds the texts
 // being judged, so a script that names itself (`configure` mentions
 // `configure`) is judged once, not again and again up to the depth limit.
-const inScript = (files: Files, moved: boolean, text: string): Files =>
-  Object.assign((p: string, r: boolean, m?: boolean) => files(p, r, m, true), {
+const inScript = (files: Files, moved: boolean, text: string, guess = false): Files => {
+  const g = guess || files.guess === true
+  return Object.assign((p: string, r: boolean, m?: boolean, s?: boolean | 'guess') => files(p, r, m, g || s === 'guess' ? 'guess' : true), {
     script: true as const,
     moved: moved || files.moved === true,
     chain: new Set([...(files.chain ?? []), text]),
+    ...(g ? { guess: true as const } : {}),
   })
+}
 
 // A path that names no fixed file: a variable, a substitution or a glob.
 const UNRESOLVED = /[$`*?[\]{}]/
@@ -608,6 +614,29 @@ function runTails(words: Cmd): { cmds: Cmd[]; moved: boolean }[] {
   return out
 }
 
+// The scripts a command hands a shell or `eval` as text (`sh -c '…'`,
+// `eval …`), at any word, so a wrapper in front does not hide them.
+function inlineScripts(words: Cmd): string[] {
+  const out: string[] = []
+  for (let i = 0; i < words.length; i++) {
+    const b = base(words[i]!)
+    if (!SHELLS.has(b) && b !== 'eval') continue
+    const rest = words.slice(i + 1)
+    const c = rest.findIndex(a => /^-[a-z]*c[a-z]*$/.test(a))
+    const script = b === 'eval' ? rest.join(' ') : c >= 0 ? rest[c + 1] : undefined
+    if (script !== undefined) out.push(script)
+  }
+  return out
+}
+
+// The commands of the substitutions in a text (`$(cat f)`, `` `cat f` ``):
+// what they print is run when the text is a shell's script.
+const substitutions = (text: string): Cmd[] =>
+  [...text.matchAll(/\$\(([^]*?)\)|`([^`]*)`/g)].flatMap(m => parse(m[1] ?? m[2] ?? '').cmds)
+
+// Options of xargs that take the next word as their value.
+const XARGS_ARGS = new Set(['-d', '-E', '-L', '-n', '-P', '-s', '--delimiter', '--eof', '--max-args', '--max-chars', '--max-lines', '--max-procs', '--process-slot-var'])
+
 // The script files one command runs, whether a shell reads its script from
 // stdin, and the file it runs as a program (`./f`), which runs as a shell
 // script only when its `#!` line names no other interpreter. The tools the
@@ -618,6 +647,39 @@ function runsFiles(words: Cmd): { paths: string[]; stdin: boolean; exec?: string
   words = body(words)
   const at = program(words)
   if (at < 0) return none
+  // xargs hands its input (stdin, or the file of `-a`) to the command as
+  // words. When they are the script of a shell -c (no script word, or one
+  // that is just the replace string, `xargs -I{} sh -c {}`), that shell counts
+  // as one on stdin and the `-a` file as its input.
+  const x = words.findIndex(w => base(w) === 'xargs')
+  if (x >= 0 && x < at) {
+    const inputs: string[] = []
+    let replace: string | undefined
+    let i = x + 1
+    for (; i < words.length && words[i]!.startsWith('-'); i++) {
+      const w = words[i]!
+      if (w === '--') {
+        i++
+        break
+      }
+      const m = w.match(/^(?:-a|--arg-file=?)(.*)$/)
+      const r = w.match(/^(?:-I|--replace=?)(.*)$/) ?? w.match(/^-i(.*)$/)
+      if (m) {
+        const f = m[1] || words[++i]
+        if (f !== undefined) inputs.push(f)
+      } else if (r) replace = r[1] || (w === '-I' ? words[++i] ?? '' : '{}')
+      else if (XARGS_ARGS.has(w)) i++
+    }
+    const inner = body(words.slice(i))
+    const k = program(inner)
+    const got = runsFiles(words.slice(i))
+    if (k >= 0 && SHELLS.has(base(inner[k]!))) {
+      const rest = inner.slice(k + 1)
+      const c = rest.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))
+      if (c >= 0 && (c + 1 >= rest.length || rest[c + 1] === replace)) return { paths: [...got.paths, ...inputs], stdin: true }
+    }
+    return got
+  }
   const prog = words[at]!
   const b = base(prog)
   const args = words.slice(at + 1)
@@ -643,7 +705,8 @@ function runsFiles(words: Cmd): { paths: string[]; stdin: boolean; exec?: string
       const a = args[i]!
       // -c runs the next word, judged as a line; -s reads stdin and takes the
       // words after it as arguments.
-      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) return { paths, stdin: false }
+      // -c with no script word takes it from xargs (`cat f | xargs -0 sh -c`).
+      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(a)) return { paths, stdin: i + 1 >= args.length }
       if (/^-[a-zA-Z]*s[a-zA-Z]*$/.test(a)) break
       if (SHELL_FILE_OPTS.has(a)) {
         if (i + 1 < args.length) paths.push(args[++i]!)
@@ -665,6 +728,9 @@ function runsFiles(words: Cmd): { paths: string[]; stdin: boolean; exec?: string
     return { paths, stdin: piped || paths.length === 0 }
   }
   if (b === 'source' || b === '.') return { paths: args.length ? [args[0]!] : [], stdin: false }
+  // `eval $(cat f)`: an unquoted substitution leaves eval with no words here,
+  // and it runs what the substitution prints.
+  if (b === 'eval') return { paths: [], stdin: args.length === 0 }
   if (prog.includes('/') && !FILE_TOOLS.has(b) && b !== 'security') return { paths: [], stdin: false, exec: prog }
   return none
 }
@@ -699,6 +765,7 @@ function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
     if (lenient && (UNRESOLVED.test(p) || (moves && relative(p)))) return false
     if (moves && relative(p)) return files(p, run, true), true
     const t = files(p, run)
+    if (t === null && files.guess) return false
     if (t === null || (run && t === undefined)) return !(lenient && t === undefined)
     if (typeof t !== 'string' || (exec && otherInterpreter(t)) || files.chain?.has(t)) return false
     return readsKeychain(t, depth + 1, inScript(files, moves, t))
@@ -709,6 +776,16 @@ function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
     // A command a program runs is judged like a line of its own, after a `cd`
     // when it runs in another directory.
     for (const t of runTails(c)) if (scriptsRead(moves || t.moved ? [['cd'], ...t.cmds] : t.cmds, depth + 1, files)) return true
+    // `eval "$(cat f)"`, `bash -c "$(< f)"`: what the substitution prints is
+    // the script, so the files its commands name are judged like the producers
+    // of a shell on stdin. A shell in a container runs there and is left out.
+    const cb = body(c)
+    const cp = program(cb)
+    if (!(cp >= 0 && CONTAINERS.has(base(cb[cp]!))))
+      for (const s of inlineScripts(c)) {
+        const subs = substitutions(s)
+        if (subs.length && scriptsRead([...(moves ? [['cd']] : []), ...subs, ['sh']], depth + 1, files)) return true
+      }
     // A shell that reads stdin may get any file another command of the line
     // names: each word that names a file is judged, flags and programs aside.
     if (stdin)
@@ -716,11 +793,14 @@ function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
         if (j === i) continue
         const at = program(o)
         for (const [k, w] of o.entries()) {
-          if (k === at || k < at || /^-/.test(w) || /^\d*>/.test(w)) continue
+          // `$(<f)` reads f: the word stands where the program would.
+          if ((k === at && !/^\d*<[^<]/.test(w)) || k < at || /^-/.test(w) || /^\d*>/.test(w)) continue
           const p = w.replace(/^\d*</, '')
           if (lenient && (UNRESOLVED.test(p) || (anyMove && relative(p)))) continue
           const t = anyMove && !lenient ? files(w, false, true) : files(p, false)
-          if (t === null || (typeof t === 'string' && !files.chain?.has(t) && readsKeychain(t, depth + 1, inScript(files, anyMove, t)))) return true
+          // Inside a script such a word is best effort: one that cannot be
+          // read (`/swapfile` in bash_completion) is skipped.
+          if ((t === null && !lenient) || (typeof t === 'string' && !files.chain?.has(t) && readsKeychain(t, depth + 1, inScript(files, anyMove, t, lenient)))) return true
         }
       }
     // A `cd` moves the shell for the commands after it.
@@ -807,15 +887,8 @@ function cmdReads(words: Cmd, depth: number, files?: Files): boolean {
   // The age identity file opens every secret. Programs that only look at the
   // file's name or mode, and change nothing, may take its path; masking covers the other routes.
   if (!KEY_PATH_SAFE.has(prog) && words.some(w => /sops\/age(\/|$)/.test(w))) return true
-  for (let i = 0; i < words.length; i++) {
-    if (SHELLS.has(base(words[i]!)) || base(words[i]!) === 'eval') {
-      const rest = words.slice(i + 1)
-      const c = rest.findIndex(a => /^-[a-z]*c[a-z]*$/.test(a))
-      const script = base(words[i]!) === 'eval' ? rest.join(' ') : c >= 0 ? rest[c + 1] : undefined
-      // A shell in a container runs there: its script is judged as text.
-      if (script !== undefined && readsKeychain(script, depth + 1, CONTAINERS.has(prog) ? asText(files) : files)) return true
-    }
-  }
+  // A shell in a container runs there: its script is judged as text.
+  for (const script of inlineScripts(words)) if (readsKeychain(script, depth + 1, CONTAINERS.has(prog) ? asText(files) : files)) return true
   return false
 }
 
@@ -863,11 +936,38 @@ export function bashDenied(command: string, judge: (c: string) => boolean = read
   }
 }
 
+// A shell text without its comments: an unquoted `#` that starts a word, up
+// to the end of the line. A comment cannot rewrite a file.
+export function uncommented(text: string): string {
+  let out = ''
+  // The index of the last character a backslash escaped (`\$'…'` is no `$'`).
+  let escaped = -1
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!
+    if (c === '\\') {
+      out += text.slice(i, i + 2)
+      escaped = ++i
+    } else if (c === "'" || c === '"') {
+      // `$'…'` takes backslash escapes; '…' takes none; "…" takes some.
+      const esc = c === '"' || (text[i - 1] === '$' && escaped !== i - 1)
+      let j = i + 1
+      while (j < text.length && text[j] !== c) j += esc && text[j] === '\\' ? 2 : 1
+      out += text.slice(i, j + 1)
+      i = j
+    } else if (c === '#' && (i === 0 || /[\s;&|()]/.test(text[i - 1]!))) {
+      const j = text.indexOf('\n', i)
+      if (j < 0) break
+      i = j - 1
+    } else out += c
+  }
+  return out
+}
+
 // How many times a file's name stands as a word, or the last part of a path,
-// in a text.
+// in a text, comments aside.
 function mentions(text: string, name: string): number {
   const n = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return [...text.matchAll(new RegExp(`(?<![A-Za-z0-9_.-])${n}(?![A-Za-z0-9_.-])`, 'g'))].length
+  return [...uncommented(text).matchAll(new RegExp(`(?<![A-Za-z0-9_.-])${n}(?![A-Za-z0-9_.-])`, 'g'))].length
 }
 
 // The Bash guard for the script files a line runs, as the hook calls it:
@@ -905,7 +1005,7 @@ export async function scriptsDenied(command: string, read: (path: string) => Pro
       // A name a script repeats is not checked for a rewrite (see Files).
       if (!script && (typeof t === 'string' || t === null || (run && t === undefined))) runs.add(p)
       if (run && typeof t === 'string') scripts.add(p)
-      if (script && t === null) unread = true
+      if (script === true && run && t === null) unread = true
       return t
     }
     const denied = bashDenied(command, c => readsKeychain(c, 0, files))
