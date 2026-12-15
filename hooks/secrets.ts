@@ -163,11 +163,14 @@ export function maskDeep(value: unknown, secrets: { name: string; values: string
 // The command is split into words with shell quoting, so quoted text such as a
 // commit message is one word and never a command.
 type Cmd = string[]
+// A heredoc body and the command it feeds; `quoted` when its tag is quoted
+// (`<<'EOF'`), so the shell does not expand `$(…)` in it.
+type Body = { cmd: Cmd; body: string; quoted: boolean }
 
-function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: { cmd: Cmd; body: string }[] } {
+function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: Body[] } {
   const cmds: Cmd[] = []
   const subs: string[] = []
-  const bodies: { cmd: Cmd; body: string }[] = []
+  const bodies: Body[] = []
   let cmd: Cmd = []
   let word = ''
   let inWord = false
@@ -181,14 +184,14 @@ function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: { cmd: Cmd; 
     if (cmd.length) cmds.push(cmd)
     cmd = []
   }
-  const heredocs: { tag: string; cmd: Cmd }[] = []
+  const heredocs: { tag: string; cmd: Cmd; quoted: boolean }[] = []
   for (let i = 0; i < src.length; i++) {
     const c = src[i]!
     // A heredoc body is data, not commands: skip it up to its delimiter line.
     if (c === '<' && src[i + 1] === '<' && src[i + 2] !== '<') {
       const m = src.slice(i + 2).match(/^-?\s*(['"]?)([A-Za-z0-9_]+)\1/)
       if (m) {
-        heredocs.push({ tag: m[2]!, cmd })
+        heredocs.push({ tag: m[2]!, cmd, quoted: m[1] !== '' })
         i += 1 + m[0].length
         continue
       }
@@ -196,10 +199,10 @@ function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: { cmd: Cmd; 
     if (c === '\n' && heredocs.length) {
       endCmd()
       let at = i + 1
-      for (const { tag, cmd: owner } of heredocs.splice(0)) {
+      for (const { tag, cmd: owner, quoted } of heredocs.splice(0)) {
         const lines = src.slice(at).split('\n')
         const k = lines.findIndex(l => l.trim() === tag)
-        bodies.push({ cmd: owner, body: (k < 0 ? lines : lines.slice(0, k)).join('\n') })
+        bodies.push({ cmd: owner, body: (k < 0 ? lines : lines.slice(0, k)).join('\n'), quoted })
         at += k < 0 ? src.length : lines.slice(0, k + 1).join('\n').length + 1
       }
       i = Math.min(at, src.length) - 1
@@ -233,6 +236,15 @@ function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: { cmd: Cmd; 
     } else if (c === '$' && src[i + 1] === '(') {
       endCmd()
       i++
+    } else if (c === '<' || c === '>') {
+      // A redirect ends the word before it unless that word is a file
+      // descriptor (`2>`), and stays one word with its target (`sh<f` is
+      // `sh <f`, `./x.sh>log` is `./x.sh >log`, `2>&1` is one word).
+      if (!/^\d+$/.test(word)) endWord()
+      const op = src.slice(i).match(/^(<<<|<<|<>|<&|<|>>|>&|>\||>)/)![0]
+      word += op
+      inWord = true
+      i += op.length - 1
     } else if (';&|\n()`'.includes(c)) {
       endCmd()
     } else if (c === ' ' || c === '\t') {
@@ -245,6 +257,11 @@ function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: { cmd: Cmd; 
   endCmd()
   return { cmds, subs, bodies }
 }
+
+// A redirect word as parse gives it, and one without its target.
+const REDIRECT = /^\d*(<|>)/
+const REDIRECT_OP = /^\d*(<<<|<<|<>|<&|<|>>|>&|>\||>)$/
+const HERE_STRING = /^\d*<<<(.*)$/
 
 // Programs that run another program: the one they run is what a rule judges.
 const WRAPPERS = new Set(['env', 'sudo', 'command', 'exec', 'nohup', 'time', 'timeout', 'nice', 'xargs', 'builtin', 'doas'])
@@ -259,6 +276,11 @@ function program(words: Cmd): number {
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) continue
+    // A redirect may stand before the program (`<f sh`, `2>/dev/null bash f`).
+    if (REDIRECT.test(w)) {
+      if (REDIRECT_OP.test(w)) i++
+      continue
+    }
     if (WRAPPERS.has(base(w))) {
       wrapped = true
       continue
@@ -625,6 +647,13 @@ function inlineScripts(words: Cmd): string[] {
     const c = rest.findIndex(a => /^-[a-z]*c[a-z]*$/.test(a))
     const script = b === 'eval' ? rest.join(' ') : c >= 0 ? rest[c + 1] : undefined
     if (script !== undefined) out.push(script)
+    // `bash <<< "…"` runs the here-string.
+    if (b !== 'eval')
+      for (const [k, a] of rest.entries()) {
+        const h = a.match(HERE_STRING)
+        const t = h && (h[1] || rest[k + 1])
+        if (t) out.push(t)
+      }
   }
   return out
 }
@@ -686,16 +715,19 @@ function runsFiles(words: Cmd): { paths: string[]; stdin: boolean; exec?: string
   if (SHELLS.has(b)) {
     // A redirect gives the shell its script on stdin: from a file, which is
     // read, from the stdin of the line, or from /dev/null, which runs nothing.
+    // A here-string (`<<<`) is a script on stdin, judged as an inline script.
     const paths: string[] = []
     let piped = false
     const input = (p: string) => {
       if (/^\/dev\/(stdin|fd\/0)$/.test(p)) piped = true
       else if (p !== '/dev/null') paths.push(p)
     }
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i]!
+    const redirects = [...words.slice(0, at), ...args]
+    for (let i = 0; i < redirects.length; i++) {
+      const a = redirects[i]!
+      if (HERE_STRING.test(a)) piped = true
       if (INPUT.test(a)) {
-        if (i + 1 < args.length) input(args[++i]!)
+        if (i + 1 < redirects.length) input(redirects[++i]!)
         continue
       }
       const m = a.match(INPUT_AT)
@@ -712,11 +744,11 @@ function runsFiles(words: Cmd): { paths: string[]; stdin: boolean; exec?: string
         if (i + 1 < args.length) paths.push(args[++i]!)
         continue
       }
-      if (SHELL_OPT_ARG.has(a) || INPUT.test(a)) {
+      if (SHELL_OPT_ARG.has(a) || REDIRECT_OP.test(a)) {
         i++
         continue
       }
-      if (INPUT_AT.test(a) || /^\d*>/.test(a)) continue
+      if (REDIRECT.test(a)) continue
       if (a === '--') {
         if (i + 1 < args.length) return { paths: [...paths, args[i + 1]!], stdin: false }
         break
@@ -748,7 +780,7 @@ function otherInterpreter(text: string): boolean {
 // and cannot be read is denied: it cannot be checked. After a `cd` in the line
 // a relative path may name another file than the one read, so it is denied too
 // (a loop that runs the `cd` first on a later pass is not seen).
-function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
+function scriptsRead(cmds: Cmd[], depth: number, files: Files, bodies: Body[] = []): boolean {
   if (depth > 4) return files.script !== true
   const isMove = (c: Cmd) => {
     const b = body(c)
@@ -761,6 +793,7 @@ function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
   const relative = (p: string) => !p.startsWith('/') && !p.startsWith('~')
   const anyMove = files.moved === true || cmds.some(isMove)
   let moves = files.moved === true
+  const anyStdin = bodies.length > 0 && cmds.some(c => runsFiles(c).stdin)
   const judge = (p: string, run: boolean, exec = false): boolean => {
     if (lenient && (UNRESOLVED.test(p) || (moves && relative(p)))) return false
     if (moves && relative(p)) return files(p, run, true), true
@@ -784,6 +817,13 @@ function scriptsRead(cmds: Cmd[], depth: number, files: Files): boolean {
     if (!(cp >= 0 && CONTAINERS.has(base(cb[cp]!))))
       for (const s of inlineScripts(c)) {
         const subs = substitutions(s)
+        if (subs.length && scriptsRead([...(moves ? [['cd']] : []), ...subs, ['sh']], depth + 1, files)) return true
+      }
+    // An unquoted heredoc expands its substitutions before a shell reads it
+    // (`bash <<EOF` with `$(cat f)` in it), like `bash -c "$(cat f)"`.
+    for (const b of bodies)
+      if (b.cmd === c && !b.quoted && (c.some(w => SHELLS.has(base(w))) || anyStdin)) {
+        const subs = substitutions(b.body)
         if (subs.length && scriptsRead([...(moves ? [['cd']] : []), ...subs, ['sh']], depth + 1, files)) return true
       }
     // A shell that reads stdin may get any file another command of the line
@@ -918,7 +958,7 @@ export function readsKeychain(command: string, depth = 0, files?: Files): boolea
   if (depth === 0 && STEERS.test(command) && writesFile(command)) return true
   const { cmds, subs, bodies } = parse(command)
   return (
-    (files !== undefined && files.text !== true && scriptsRead(cmds, depth, files)) ||
+    (files !== undefined && files.text !== true && scriptsRead(cmds, depth, files, bodies)) ||
     cmds.some(c => cmdReads(c, depth, files)) ||
     subs.some(s => readsKeychain(s, depth + 1, files)) ||
     // A heredoc is data unless its consumer is a shell, which runs it.

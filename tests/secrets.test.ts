@@ -676,6 +676,40 @@ describe('secrets', () => {
     expect(await scriptsDenied('cat /swapfile | sh', read)).toBe('unchecked')
   })
 
+  test('a redirect without spaces or before the program does not hide a shell', async () => {
+    const disk: Record<string, string | null> = { 'dump.sh': 'sops -d kilo.enc.json\n', 'ok.sh': 'echo hi\n', './ok.sh': 'echo hi\n', 'build.sh': 'echo build\n', 'big.log': null }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of [
+      'sh<dump.sh',
+      'bash<dump.sh',
+      '< dump.sh sh',
+      'FOO=1 <dump.sh sh',
+      '>out.txt bash dump.sh',
+      'cat<dump.sh|sh',
+      'bash<<<$(cat dump.sh)',
+      '2>/dev/null bash dump.sh',
+      'bash <<< "bash dump.sh"',
+    ]) expect(await scriptsDenied(c, read)).toBe('reads')
+    for (const c of [
+      './ok.sh>out.txt',
+      'bash ok.sh>out.txt',
+      './ok.sh 2>&1 | tail -1',
+      'bash ok.sh 2>/dev/null>out.txt',
+      'bash > build.log build.sh',
+      'bash <<< "echo hello"',
+      'echo a>b',
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+  })
+
+  test('a substitution in an unquoted heredoc fed to a shell is judged', async () => {
+    const disk: Record<string, string> = { 'dump.sh': 'sops -d kilo.enc.json\n', 'names.txt': 'a.txt\n' }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of ['bash <<EOF\n$(cat dump.sh)\nEOF', 'sh <<-EOF\n\t`cat dump.sh`\n\tEOF', 'cat <<EOF | sh\n$(< dump.sh)\nEOF']) expect(await scriptsDenied(c, read)).toBe('reads')
+    expect(await scriptsDenied('cd sub && bash <<EOF\n$(cat dump.sh)\nEOF', read)).toBe('unchecked')
+    for (const c of ["bash <<'EOF'\n$(cat dump.sh)\nEOF", 'bash <<"EOF"\n$(cat dump.sh)\nEOF', 'cat <<EOF > out.txt\n$(cat dump.sh)\nEOF', 'bash <<EOF\necho $(cat names.txt)\nEOF'])
+      expect(await scriptsDenied(c, read)).toBe(undefined)
+  })
+
   test('a script reader that throws leaves the file unchecked', async () => {
     expect(await scriptsDenied('bash x.sh', async () => { throw new Error('boom') })).toBe('unchecked')
     expect(await scriptsDenied('ls', async () => { throw new Error('boom') })).toBe(undefined)
