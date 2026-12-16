@@ -249,6 +249,12 @@ function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: Body[] } {
       endCmd()
     } else if (c === ' ' || c === '\t') {
       endWord()
+    } else if (c === '#' && !inWord) {
+      // A `#` that starts a word starts a comment up to the end of the line,
+      // as in a non-interactive shell (`#!/bin/bash`); `$#`, `${#x}` and
+      // `a#b` stay words.
+      const j = src.indexOf('\n', i)
+      i = (j < 0 ? src.length : j) - 1
     } else {
       word += c
       inWord = true

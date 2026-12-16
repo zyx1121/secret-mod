@@ -710,6 +710,21 @@ describe('secrets', () => {
       expect(await scriptsDenied(c, read)).toBe(undefined)
   })
 
+  test('a #! line or a comment does not make a script a shell on stdin', async () => {
+    const disk: Record<string, string> = {
+      'README.md': 'Run `security find-generic-password -w` to see it.\n',
+      'rel.sh': '#!/usr/bin/env bash\nset -e\nsed -i s/a/b/ README.md\n',
+      './rel.sh': '#!/usr/bin/env bash\nset -e\nsed -i s/a/b/ README.md\n',
+      'dump.sh': '#!/bin/bash\nsops -d kilo.enc.json\n',
+      './dump.sh': '#!/bin/bash\nsops -d kilo.enc.json\n',
+    }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of ['./rel.sh', 'bash rel.sh', 'echo ok # bash missing.sh', 'echo ok # x; bash missing.sh']) expect(await scriptsDenied(c, read)).toBe(undefined)
+    for (const c of ['bash dump.sh', './dump.sh', 'echo a #x\nbash dump.sh']) expect(await scriptsDenied(c, read)).toBe('reads')
+    for (const c of ['echo ${#x}; sops -d f', 'echo a#b; sops -d f', 'echo $#; sops -d f']) expect(bashDenied(c)).toBeTruthy()
+    expect(bashDenied('echo ok # sops -d f')).toBeFalsy()
+  })
+
   test('a script reader that throws leaves the file unchecked', async () => {
     expect(await scriptsDenied('bash x.sh', async () => { throw new Error('boom') })).toBe('unchecked')
     expect(await scriptsDenied('ls', async () => { throw new Error('boom') })).toBe(undefined)
