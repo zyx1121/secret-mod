@@ -167,6 +167,14 @@ type Cmd = string[]
 // (`<<'EOF'`), so the shell does not expand `$(…)` in it.
 type Body = { cmd: Cmd; body: string; quoted: boolean }
 
+// Where a comment that starts at `at` ends: the next newline, or inside
+// backquotes the next backquote if it comes first (that only fails closed).
+function commentEnd(src: string, at: number, inTick: boolean): number {
+  const nl = src.indexOf('\n', at)
+  const tick = inTick ? src.indexOf('`', at) : -1
+  return tick >= 0 && (nl < 0 || tick < nl) ? tick : nl
+}
+
 function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: Body[] } {
   const cmds: Cmd[] = []
   const subs: string[] = []
@@ -185,6 +193,9 @@ function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: Body[] } {
     cmd = []
   }
   const heredocs: { tag: string; cmd: Cmd; quoted: boolean }[] = []
+  // Open `${` and backquote spans: a `#` there is no comment to bash.
+  let braces = 0
+  let inTick = false
   for (let i = 0; i < src.length; i++) {
     const c = src[i]!
     // A heredoc body is data, not commands: skip it up to its delimiter line.
@@ -246,16 +257,20 @@ function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: Body[] } {
       inWord = true
       i += op.length - 1
     } else if (';&|\n()`'.includes(c)) {
+      if (c === '`') inTick = !inTick
       endCmd()
     } else if (c === ' ' || c === '\t') {
       endWord()
-    } else if (c === '#' && !inWord) {
+    } else if (c === '#' && !inWord && braces === 0) {
       // A `#` that starts a word starts a comment up to the end of the line,
       // as in a non-interactive shell (`#!/bin/bash`); `$#`, `${#x}` and
-      // `a#b` stay words.
-      const j = src.indexOf('\n', i)
+      // `a#b` stay words. Inside `${…}` it is no comment, and inside
+      // backquotes the comment ends at the next backquote.
+      const j = commentEnd(src, i, inTick)
       i = (j < 0 ? src.length : j) - 1
     } else {
+      if (c === '{' && src[i - 1] === '$') braces++
+      else if (c === '}' && braces > 0) braces--
       word += c
       inWord = true
     }
@@ -988,6 +1003,9 @@ export function uncommented(text: string): string {
   let out = ''
   // The index of the last character a backslash escaped (`\$'…'` is no `$'`).
   let escaped = -1
+  // The same `${…}` and backquote rules as parse.
+  let braces = 0
+  let inTick = false
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!
     if (c === '\\') {
@@ -1000,11 +1018,16 @@ export function uncommented(text: string): string {
       while (j < text.length && text[j] !== c) j += esc && text[j] === '\\' ? 2 : 1
       out += text.slice(i, j + 1)
       i = j
-    } else if (c === '#' && (i === 0 || /[\s;&|()]/.test(text[i - 1]!))) {
-      const j = text.indexOf('\n', i)
+    } else if (c === '#' && braces === 0 && (i === 0 || /[\s;&|()`]/.test(text[i - 1]!))) {
+      const j = commentEnd(text, i, inTick)
       if (j < 0) break
       i = j - 1
-    } else out += c
+    } else {
+      if (c === '`') inTick = !inTick
+      else if (c === '{' && text[i - 1] === '$') braces++
+      else if (c === '}' && braces > 0) braces--
+      out += c
+    }
   }
   return out
 }

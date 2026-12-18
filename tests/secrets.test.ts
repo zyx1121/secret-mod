@@ -725,6 +725,26 @@ describe('secrets', () => {
     expect(bashDenied('echo ok # sops -d f')).toBeFalsy()
   })
 
+  test('a # inside ${…} or backquotes does not hide the command after it', async () => {
+    const lines = [
+      'echo ${x:- #}; sops -d kilo.enc.json',
+      'echo ${x:- #}; security find-generic-password -w',
+      'echo ${x/ #/}; sops -d f',
+      'echo `# x`; sops -d kilo.enc.json',
+      'echo ${x:-${y:- #}}; sops -d f',
+    ]
+    for (const c of lines) expect(bashDenied(c)).toBeTruthy()
+    const disk: Record<string, string> = Object.fromEntries(lines.map((l, i) => [`d${i}.sh`, `#!/bin/bash\n${l}\n`]))
+    const read = async (p: string) => (p in disk ? disk[p]! : undefined)
+    for (const f of Object.keys(disk)) expect(await scriptsDenied(`bash ${f}`, read)).toBe('reads')
+    // A comment still ends a line after the span closes.
+    expect(bashDenied('echo ${x:-a} # sops -d f')).toBeFalsy()
+    expect(bashDenied('echo `true` # sops -d f')).toBeFalsy()
+    // The rewrite count sees the same text: a name after `${x:- #}` counts.
+    expect(uncommented('echo ${x:- #}; cp a main.sh\n# main.sh\n')).toBe('echo ${x:- #}; cp a main.sh\n\n')
+    expect(uncommented('echo `# x` main.sh')).toBe('echo `` main.sh')
+  })
+
   test('a script reader that throws leaves the file unchecked', async () => {
     expect(await scriptsDenied('bash x.sh', async () => { throw new Error('boom') })).toBe('unchecked')
     expect(await scriptsDenied('ls', async () => { throw new Error('boom') })).toBe(undefined)
