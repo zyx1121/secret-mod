@@ -175,6 +175,14 @@ function commentEnd(src: string, at: number, inTick: boolean): number {
   return tick >= 0 && (nl < 0 || tick < nl) ? tick : nl
 }
 
+// Whether a `#` at `at` may start a comment: only at the start of the text or
+// after a blank, `;`, `&`, `|` or `(`. After a closing `)` or a backquote bash
+// keeps it in the same word (`echo $(true)#; cmd` runs cmd), and keeping the
+// text only fails closed.
+function commentStart(src: string, at: number): boolean {
+  return at === 0 || /[\s;&|(]/.test(src[at - 1]!)
+}
+
 function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: Body[] } {
   const cmds: Cmd[] = []
   const subs: string[] = []
@@ -261,11 +269,12 @@ function parse(src: string): { cmds: Cmd[]; subs: string[]; bodies: Body[] } {
       endCmd()
     } else if (c === ' ' || c === '\t') {
       endWord()
-    } else if (c === '#' && !inWord && braces === 0) {
+    } else if (c === '#' && !inWord && braces === 0 && commentStart(src, i)) {
       // A `#` that starts a word starts a comment up to the end of the line,
       // as in a non-interactive shell (`#!/bin/bash`); `$#`, `${#x}` and
-      // `a#b` stay words. Inside `${…}` it is no comment, and inside
-      // backquotes the comment ends at the next backquote.
+      // `a#b` stay words, and so does `$(true)#` (see commentStart). Inside
+      // `${…}` it is no comment, and inside backquotes the comment ends at
+      // the next backquote.
       const j = commentEnd(src, i, inTick)
       i = (j < 0 ? src.length : j) - 1
     } else {
@@ -1018,7 +1027,7 @@ export function uncommented(text: string): string {
       while (j < text.length && text[j] !== c) j += esc && text[j] === '\\' ? 2 : 1
       out += text.slice(i, j + 1)
       i = j
-    } else if (c === '#' && braces === 0 && (i === 0 || /[\s;&|()`]/.test(text[i - 1]!))) {
+    } else if (c === '#' && braces === 0 && commentStart(text, i)) {
       const j = commentEnd(text, i, inTick)
       if (j < 0) break
       i = j - 1

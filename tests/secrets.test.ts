@@ -742,7 +742,30 @@ describe('secrets', () => {
     expect(bashDenied('echo `true` # sops -d f')).toBeFalsy()
     // The rewrite count sees the same text: a name after `${x:- #}` counts.
     expect(uncommented('echo ${x:- #}; cp a main.sh\n# main.sh\n')).toBe('echo ${x:- #}; cp a main.sh\n\n')
-    expect(uncommented('echo `# x` main.sh')).toBe('echo `` main.sh')
+    // A `#` right after a backquote stays text (round 11), which keeps more.
+    expect(uncommented('echo `# x` main.sh')).toBe('echo `# x` main.sh')
+  })
+
+  test('a # right after a closing ) or backquote does not hide the command after it', async () => {
+    const lines = [
+      'echo $(true)#; sops -d f',
+      'echo `true`#; sops -d f',
+      'echo a`true`#b; sops -d f',
+      'echo $((1))#; sops -d f',
+      'echo <(true)#; sops -d f',
+      'x=$(true)#; sops -d f',
+    ]
+    for (const c of lines) expect(bashDenied(c)).toBeTruthy()
+    const disk: Record<string, string> = { '/abs/s.sh': '#!/bin/bash\necho $(true)#; sops -d kilo.enc.json\n' }
+    const read = async (p: string) => (p in disk ? disk[p]! : undefined)
+    expect(await scriptsDenied('bash /abs/s.sh', read)).toBe('reads')
+    // The rewrite count keeps the text after such a `#`.
+    expect(uncommented('echo $(true)#; cp a main.sh')).toBe('echo $(true)#; cp a main.sh')
+    // A comment after a blank still ends the line.
+    expect(bashDenied('echo ok # sops -d f')).toBeFalsy()
+    expect(bashDenied('echo `true` # sops -d f')).toBeFalsy()
+    expect(bashDenied('echo $(true) # sops -d f')).toBeFalsy()
+    expect(bashDenied('echo ok;# sops -d f')).toBeFalsy()
   })
 
   test('a script reader that throws leaves the file unchecked', async () => {
