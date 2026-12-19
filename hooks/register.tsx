@@ -40,9 +40,12 @@ const NO_FORM =
   'secret-mod: there is no form on this machine. A value that a command produces (a token an API returns) goes in with ' +
   '`<command> | kilo-secrets set <name> --account <account> --comment "<what it is>"` through the run tool; it must not pass through the conversation. ' +
   'A value Loki has to type is saved on the Mac (workbench) and arrives here within a few minutes.'
-const NO_DELETE =
-  'secret-mod: nothing on this machine removes a secret from the encrypted file. Delete it on the Mac (workbench). ' +
-  'To change a value, store it again under the same name.'
+// On the file backend no dialog reaches a person, so the caller restates the
+// name in `confirm` to say Loki asked for this delete. The file keeps a
+// tombstone: every machine learns of the removal, and the Mac's next restore
+// deletes its keychain copy.
+const FILE_DELETE_CONFIRM =
+  'secret-mod: no dialog reaches Loki on this machine. Delete only a secret Loki asked to delete, and pass the same name in confirm.'
 
 // Neither listing prints a value: `security dump-keychain` without -d gives
 // attributes only, and `kilo-secrets meta` gives name, account and comment.
@@ -367,10 +370,13 @@ export const register: Register = on => {
     })
     await $.tool.register({
       name: 'delete',
-      description: 'Delete kilo/<name> from the keychain. Loki confirms in a dialog first. To change a value, call ask with the same name instead.',
+      description: 'Delete kilo/<name>. On macOS Loki confirms in a dialog first. Elsewhere it is removed from the encrypted file (kilo-secrets remove) when confirm repeats the name: delete only what Loki asked to delete. To change a value, call ask with the same name instead.',
       inputSchema: {
         type: 'object',
-        properties: { name: { type: 'string', description: 'Name without the kilo/ prefix' } },
+        properties: {
+          name: { type: 'string', description: 'Name without the kilo/ prefix' },
+          confirm: { type: 'string', description: 'Off macOS: the same name again, because Loki asked for this delete' },
+        },
         required: ['name'],
       },
     })
@@ -404,7 +410,16 @@ export const register: Register = on => {
   on('tool.call', { tool: 'mcp__secret-mod__delete' }, async ($: any, e: any) => {
     const name = String(e.name ?? '').replace(/^kilo\//, '')
     if (!NAME.test(name)) return fail('name must be lowercase letters, digits and hyphens.')
-    if ((await where($)) === 'file') return fail(NO_DELETE)
+    if ((await where($)) === 'file') {
+      if (String(e.confirm ?? '').replace(/^kilo\//, '') !== name) return fail(FILE_DELETE_CONFIRM)
+      // argv only: no value is involved, and no shell or environment comes from the caller.
+      const r = await $.process.run(['kilo-secrets', 'remove', PREFIX + name], { timeoutMs: 60_000 })
+      const said = String(r.stdout ?? '').trim()
+      if (r.exitCode !== 0) return fail(`kilo-secrets could not remove ${PREFIX}${name}: ${said || String(r.stderr ?? '').trim().split('\n').pop() || 'no reason given'}`)
+      await $.store.delete(metaKey(name))
+      refreshKnown($)
+      return text(`${said ? said.replace(/\.?$/, '.') : `Removed ${PREFIX}${name}.`} The Mac's next restore deletes its keychain copy. The old value stays in the history of the encrypted file.`)
+    }
     if ((await readValue($, name)) === undefined) return fail(`No keychain item ${PREFIX}${name}.`)
     let answer = 'Keep'
     try {

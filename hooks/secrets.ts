@@ -24,6 +24,26 @@ export function envFor(name: string, value: string, account: string): Record<str
   return env
 }
 
+// Credentials recognized by their shape, so a token that was never stored as a
+// kilo/ item is still masked: a service env file read with a filter on variable
+// names lets `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer sk_...` through.
+// Each shape has a fixed prefix or the Bearer scheme, so ordinary output does not match.
+export const SHAPES: [RegExp, string][] = [
+  [/\b(Bearer(?:\s+|%20))[A-Za-z0-9._~+/=-]{20,}/g, '$1[token]'],
+  [/\bsk_[0-9a-f]{40,}\b/g, '[token]'],
+  [/\bsk-ant-[A-Za-z0-9_-]{20,}/g, '[token]'],
+  [/\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}/g, '[token]'],
+  [/\bgh[pousr]_[A-Za-z0-9]{36,}\b/g, '[token]'],
+  [/\bgithub_pat_[A-Za-z0-9_]{40,}\b/g, '[token]'],
+  [/\bglpat-[A-Za-z0-9_-]{20,}/g, '[token]'],
+]
+
+export function maskShapes(out: string): string {
+  let masked = out
+  for (const [re, to] of SHAPES) masked = masked.replace(re, to)
+  return masked
+}
+
 export function mask(out: string, secrets: { name: string; values: string[] }[]): string {
   let masked = out
   for (const s of secrets) {
@@ -31,7 +51,7 @@ export function mask(out: string, secrets: { name: string; values: string[] }[])
       if (v.length > 0) masked = masked.split(v).join(`[${PREFIX}${s.name}]`)
     }
   }
-  return masked
+  return maskShapes(masked)
 }
 
 

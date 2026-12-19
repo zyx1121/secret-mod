@@ -32,7 +32,8 @@ When Claude needs a password or a token, it asks for it with a tool. You type th
 - **Index without values**: `list` reads names, accounts and comments from the keychain.
 - **Use without seeing**: `run` starts a command with the secrets as env vars and masks every value in the output.
 - **Guard every tool**: Bash cannot print a keychain value (`security find-generic-password -w`, `dump-keychain -d`, `security -i`). Any tool result that holds a `kilo/` value, raw or as base64, URL encoding, hex or a JSON string, is masked before Claude sees it, failed calls included. In a multi-field secret, the fields `host`, `hostname`, `domain`, `port`, `region`, `user`, `username` and `email` are masked only in `run` output, and an `account` field is never masked, like the keychain account.
-- **Update and delete**: `ask` with the same name updates an item and keeps its account. `delete` asks you first.
+- **Mask by shape**: a token that no `kilo/` item holds is still masked when its shape is known: a `Bearer` value of 20 or more characters, `sk_<hex>`, `sk-ant-`, `sk-`, `ghp_` and the other GitHub prefixes, `github_pat_` and `glpat-`. A service env file read with a filter on variable names no longer leaks the header that carries the token.
+- **Update and delete**: `ask` with the same name updates an item and keeps its account. `delete` asks you first on macOS.
 
 ## Quick start
 
@@ -58,7 +59,7 @@ The mod adds 4 tools, listed as `mcp__secret-mod__<name>`:
 | `ask` | Shows the form for `kilo/<name>`. It returns at once, and a message starts the next turn when you save or cancel |
 | `run` | Runs `zsh -c <command>` with the secrets as env vars, output masked |
 | `list` | Lists the `kilo/` items with their env var names |
-| `delete` | Deletes `kilo/<name>` after you confirm |
+| `delete` | Deletes `kilo/<name>`: after you confirm on macOS, or when `confirm` repeats the name elsewhere |
 
 The form takes the keyboard after a click or `ctrl+x tab`.
 
@@ -87,7 +88,7 @@ For the secret `nycu-portal`, `run` sets:
 - The guard does not judge a program found on PATH by its bare name, a shell started through another tool (`busybox sh f`, `parallel bash ::: f`), a script an interpreter runs (`python f.py`, or `./f` whose `#!` line names one), a git hook, a Dockerfile, an alias saved by an earlier command, or a script a background command changes after the check. Masking still covers values of 8 or more characters.
 - When the keychain cannot be read (locked, or over ssh), tool results are withheld until it can.
 - The form shows what you type in plain text.
-- The keychain needs macOS. On another system the secrets live in the sops file, through a `kilo-secrets` command on the PATH: `list`, `run` and the masking read it (`meta`, `dump`, `get`). There is no form there: `ask` says how to store a value with `kilo-secrets set`, and `delete` says to use the Mac.
+- The keychain needs macOS. On another system the secrets live in the sops file, through a `kilo-secrets` command on the PATH: `list`, `run` and the masking read it (`meta`, `dump`, `get`). There is no form there: `ask` says how to store a value with `kilo-secrets set`, and `delete` runs `kilo-secrets remove` once `confirm` repeats the name, since no dialog reaches you there. The file keeps a tombstone, the Mac's next `restore` deletes its keychain copy, and the old value stays in the history of the file.
 - `kilo-secrets set` and `sync` may run, in Bash and in `run`: they print no value, so a value a command produced (a token an API returns) can be piped into `set` without entering the conversation. They must stand alone: an assignment or a wrapper in front (`GIT_…=… kilo-secrets sync`, `env … kilo-secrets set`) is stopped, since git and sops take commands and keys from their environment.
 
 ## For AI agents
