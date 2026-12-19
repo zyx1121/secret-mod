@@ -17,7 +17,7 @@ Claude 需要密碼或 token 時，用 tool 向你要。你在 prompt 上方的�
 - **不含值的索引**：`list` 從 keychain 讀名稱、帳號與註解。
 - **用而不看**：`run` 把 secret 設成環境變數再執行指令，輸出裡的值全部遮掉。
 - **依形狀遮罩**：沒存成 `kilo/` 的 token 也會遮，只要形狀認得出來：20 字元以上的 `Bearer` 值、`sk_<hex>`、`sk-ant-`、`sk-`、GitHub 的 `ghp_` 等前綴、`github_pat_`、`glpat-`。
-- **改與刪**：同名再呼叫 `ask` 就是更新，帳號保留；`delete` 會先問你。
+- **改與刪**：同名再呼叫 `ask` 就是更新，帳號保留；`delete` 在 macOS 會先問你。
 
 ## 安裝
 
@@ -41,7 +41,7 @@ export CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1
 | `ask` | 叫出 `kilo/<name>` 的表單，立刻回傳；存檔或取消時送訊息開下一輪 |
 | `run` | 用 `zsh -c` 執行指令，secret 當環境變數，輸出遮罩 |
 | `list` | 列出 `kilo/` 項目與對應的環境變數名 |
-| `delete` | 你確認後刪除 `kilo/<name>` |
+| `delete` | 刪除 `kilo/<name>`：macOS 上等你確認，其他系統要 `confirm` 再填一次名稱 |
 
 表單要點一下或按 `ctrl+x tab` 才能打字。
 
@@ -56,7 +56,7 @@ export CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1
 - 你自己貼進對話的值不會遮。
 - 讀不到 keychain 時（上鎖或經 ssh），tool 結果會先扣住，直到讀得到。
 - 表單輸入是明碼顯示。
-- 鑰匙圈需要 macOS。其他系統的密鑰放在 sops 加密檔，透過 PATH 上的 `kilo-secrets` 存取：`list`、`run` 與遮蔽讀它(`meta`、`dump`、`get`)。那裡沒有表單：`ask` 會說明怎麼用 `kilo-secrets set` 存值，`delete` 會請你回 Mac 操作。
+- 鑰匙圈需要 macOS。其他系統的密鑰放在 sops 加密檔，透過 PATH 上的 `kilo-secrets` 存取：`list`、`run` 與遮蔽讀它(`meta`、`dump`、`get`)。那裡沒有表單：`ask` 會說明怎麼用 `kilo-secrets set` 存值，`delete` 在 `confirm` 再填一次名稱時跑 `kilo-secrets remove`(那裡沒有對話框能問你)。加密檔留下刪除記號，Mac 下次 `restore` 會刪掉鑰匙圈副本，舊值仍留在加密檔的歷史裡。
 - Bash 與 `run` 都可以跑 `kilo-secrets set` 與 `sync`：兩者不印出值，所以指令自己產生的值(例如 API 回傳的 token)可以用管線送進 `set`，不會進對話。前面不能有賦值或包裝指令(`GIT_…=… kilo-secrets sync`、`env … kilo-secrets set`)，這類寫法會被擋，因為 git 與 sops 會從環境變數拿指令與金鑰。
 
 ## 授權
