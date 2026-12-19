@@ -32,6 +32,7 @@ When Claude needs a password or a token, it asks for it with a tool. You type th
 - **Index without values**: `list` reads names, accounts and comments from the keychain.
 - **Use without seeing**: `run` starts a command with the secrets as env vars and masks every value in the output.
 - **Guard every tool**: Bash cannot print a keychain value (`security find-generic-password -w`, `dump-keychain -d`, `security -i`). Any tool result that holds a `kilo/` value, raw or as base64, URL encoding, hex or a JSON string, is masked before Claude sees it, failed calls included. In a multi-field secret, the fields `host`, `hostname`, `domain`, `port`, `region`, `user`, `username` and `email` are masked only in `run` output, and an `account` field is never masked, like the keychain account.
+- **Mask by shape**: a token that no `kilo/` item holds is still masked when its shape is known: a `Bearer` value of 20 or more characters, `sk_<hex>`, `sk-ant-`, `sk-`, `ghp_` and the other GitHub prefixes, `github_pat_` and `glpat-`. A service env file read with a filter on variable names no longer leaks the header that carries the token.
 - **Update and delete**: `ask` with the same name updates an item and keeps its account. `delete` asks you first.
 
 ## Quick start
