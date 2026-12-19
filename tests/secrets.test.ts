@@ -35,6 +35,17 @@ describe('secrets', () => {
     expect(out).toBe('token=[kilo/demo] id=[kilo/demo] [kilo/demo]')
   })
 
+  test('tokens are masked by shape when no item holds them', async () => {
+    const sk = 'sk_' + '0123456789abcdef'.repeat(3)
+    expect(mask(`OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${sk}\nNAS_PORT=8080`, []))
+      .toBe('OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer [token]\nNAS_PORT=8080')
+    expect(mask(`./.env: line 13: ${sk}: command not found`, [])).toBe('./.env: line 13: [token]: command not found')
+    expect(mask('Authorization=Bearer%20abcdefghijklmnopqrstuvwxyz', [])).toBe('Authorization=Bearer%20[token]')
+    expect(mask('GH=ghp_' + 'A'.repeat(36), [])).toBe('GH=[token]')
+    expect(mask('task_id=sk_short Bearer realm', [])).toBe('task_id=sk_short Bearer realm')
+    expect(maskDeep({ stdout: `x ${sk}` }, [])).toEqual({ stdout: 'x [token]' })
+  })
+
   test('the keychain value is hex of its UTF-8 bytes', async () => {
     expect(toHex('é"')).toBe('c3a922')
   })

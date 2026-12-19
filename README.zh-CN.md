@@ -16,6 +16,7 @@ Claude 需要密码或 token 时，用 tool 向你要。你在 prompt 上方的�
 - **存进 keychain**：每个 secret 是一条 `kilo/<name>` generic password，值经 stdin 送给 `security`，不经 argv。
 - **不含值的索引**：`list` 从 keychain 读名称、账号与注释。
 - **用而不看**：`run` 把 secret 设成环境变量再执行命令，输出里的值全部遮掉。
+- **按形状遮罩**：没存成 `kilo/` 的 token 也会遮，只要形状认得出来：20 字符以上的 `Bearer` 值、`sk_<hex>`、`sk-ant-`、`sk-`、GitHub 的 `ghp_` 等前缀、`github_pat_`、`glpat-`。
 - **改与删**：同名再调用 `ask` 就是更新，账号保留；`delete` 会先问你。
 
 ## 安装
