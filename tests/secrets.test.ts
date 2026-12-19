@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { bashDenied, envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, toHex, variants, writesFile } from '../hooks/secrets'
+import { bashDenied, envFor, envPrefix, globalValues, keychainAttr, mask, maskDeep, pairValues, parseDump, parseItems, parseMeta, readsKeychain, scriptsDenied, scriptText, toHex, uncommented, variants, writesFile } from '../hooks/secrets'
 
 describe('secrets', () => {
   test('names map to env vars', async () => {
@@ -428,5 +428,359 @@ describe('secrets', () => {
     expect(bashDenied('ls', () => { throw new Error('boom') })).toBe(true)
     expect(bashDenied('ls')).toBe(false)
     expect(bashDenied('sops -d f')).toBe(true)
+  })
+
+  test('script files a command runs are judged by their text', async () => {
+    const disk: Record<string, string | false | null> = {
+      'dump.sh': 'sops -d kilo.enc.json\n',
+      './dump.sh': 'sops -d kilo.enc.json\n',
+      'get.sh': 'kilo-secrets get gitlab\n',
+      'outer.sh': 'bash ./inner.sh\n',
+      './inner.sh': 'security find-generic-password -s kilo/x -w\n',
+      'build.sh': 'set -e\necho building\nkilo-secrets list\n',
+      './build.sh': 'set -e\necho building\nkilo-secrets list\n',
+      'scripts/test': 'sops encrypt -i x.json\n',
+      '/usr/bin/tool': false,
+      '/abs/ok.sh': 'echo ok\n',
+      'notes.txt': 'not a script\n',
+      'big.sh': null,
+      './node_modules/.bin/tsc': '#!/usr/bin/env node\nrequire("../lib/tsc.js")\n',
+      './tool.py': '#!/usr/bin/python3\nimport os\nos.system("x/y")\n',
+      './plain': 'sops -d kilo.enc.json\n',
+      './bashy': '#!/usr/bin/env bash\nsops -d kilo.enc.json\n',
+    }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*]/.test(p) ? null : undefined)
+    for (const c of [
+      'bash dump.sh',
+      'sh -e dump.sh',
+      'bash -o pipefail dump.sh',
+      './dump.sh',
+      'source get.sh',
+      '. get.sh',
+      'env -i bash dump.sh',
+      'bash outer.sh',
+      'bash < dump.sh',
+      'sh <dump.sh',
+      'cat dump.sh | bash',
+      'echo ok && bash -c "bash dump.sh"',
+      'zsh --rcfile get.sh',
+      'bash -x -- dump.sh',
+      './plain',
+      './bashy',
+    ]) expect(await scriptsDenied(c, read)).toBe('reads')
+    for (const c of [
+      'bash missing.sh',
+      './missing',
+      'bash $DIR/run.sh',
+      'bash ~x/run.sh',
+      'echo "sops -d f" > build.sh; bash build.sh',
+      'cp evil build.sh && ./build.sh',
+      'cd sub && bash build.sh',
+      'cd /tmp; ./build.sh',
+      'cat big.sh | sh',
+      'cat $F | sh',
+      'echo "sops -d f" > fresh; bash < fresh',
+    ]) expect(await scriptsDenied(c, read)).toBe('unchecked')
+    for (const c of [
+      'bash build.sh',
+      './build.sh 2>&1 | tail -5',
+      'scripts/test',
+      '/usr/bin/tool --flag',
+      'bash -c "echo hi"',
+      'echo hi | sh',
+      'cat notes.txt | grep x',
+      'ls dump.sh',
+      'git status',
+      './bin/kilo-secrets list',
+      './node_modules/.bin/tsc -p .',
+      './tool.py',
+      'bash -s -- test < /dev/null',
+      'bash < /dev/null',
+      'printf true | sh',
+      'cd sub && bash /abs/ok.sh 2>/dev/null || true',
+      'bash build.sh && cd /tmp',
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+  })
+
+  test('inside a script file a path the guard cannot resolve is skipped', async () => {
+    const disk: Record<string, string | null> = {
+      './configure': 'srcdir=`dirname "$0"`\n. "$srcdir/config.sub"\nbash ./missing-helper.sh\nexec $CONFIG_SHELL "$0"\n',
+      './gradlew': 'APP_HOME=$(cd "${0%/*}" && pwd -P)\nexec "$JAVACMD" -classpath "$APP_HOME/lib/*.jar" "$@"\n',
+      '/abs/gradlew': 'APP_HOME=$(cd "${0%/*}" && pwd -P)\nexec "$JAVACMD" "$@"\n',
+      './scripts/test.sh': 'DIR="$(cd "$(dirname "$0")" && pwd)"\nsource "$DIR/lib.sh"\ncd sub && bash dump.sh\n',
+      './regen.sh': 'cp tpl.sh helper.sh\nbash helper.sh\n',
+      'helper.sh': 'echo hi\n',
+      'dump.sh': 'sops -d kilo.enc.json\n',
+      '/abs/outer.sh': 'bash dump.sh\n',
+      '/abs/direct.sh': 'echo start\nbash dump.sh\n',
+      '/abs/big.sh': 'bash big.sh\n',
+      'big.sh': null,
+      '/abs/pipe.sh': 'cat "$F" | sh\n',
+      '/abs/a.sh': 'bash /abs/c.sh\n',
+      '/abs/c.sh': 'cp tpl.sh helper.sh\n',
+      './self': "printf '' | sh\necho self done\n",
+      'self': "printf '' | sh\necho self done\n",
+      // From an autoconf configure: the backquote in the comment nests past the limit.
+      './deep.sh': [
+        "# There might be people who depend on the old broken behavior: `$host'",
+        'See \\`config.log\' for more details" "$LINENO" 5; }',
+        '{ { $as_echo "$as_me:${as_lineno-$LINENO}: error: in \\`$ac_pwd\':" >&5',
+        '$as_echo "$as_me: error: in \\`$ac_pwd\':" >&2;}',
+        'as_fn_error 77 "C compiler cannot create executables',
+        'See \\`config.log\' for more details" "$LINENO" 5; }',
+        'eval ac_try_echo="\\"\\$as_me:${as_lineno-$LINENO}: $ac_try_echo\\""',
+        '  (eval "$ac_link") 2>&5',
+      ].join('\n'),
+      './words.sh': `printf '' | sh\necho ${Array.from({ length: 100 }, (_, i) => `w${i}`).join(' ')}\n`,
+    }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*]/.test(p) ? null : undefined)
+    for (const c of [
+      './configure --prefix=/usr',
+      './gradlew build',
+      '/abs/gradlew build',
+      './scripts/test.sh',
+      './regen.sh',
+      'cd sub && bash /abs/outer.sh',
+      'bash /abs/pipe.sh',
+      './self',
+      './deep.sh',
+      './words.sh',
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+    // What a script names literally is still judged, and an unreadable file denied.
+    expect(await scriptsDenied('bash /abs/direct.sh', read)).toBe('reads')
+    expect(await scriptsDenied('bash /abs/big.sh', read)).toBe('unchecked')
+    // A nested script that names a file the line runs may rewrite it first.
+    expect(await scriptsDenied('bash /abs/a.sh; bash helper.sh', read)).toBe('unchecked')
+    // The line itself stays fail-closed.
+    expect(await scriptsDenied('bash $DIR/x.sh', read)).toBe('unchecked')
+    expect(await scriptsDenied('cd sub && bash dump.sh', read)).toBe('unchecked')
+  })
+
+  test('a NUL byte does not hide a script', async () => {
+    expect(scriptText('sops -d kilo.enc.json\n\0')).toBe('sops -d kilo.enc.json\n')
+    expect(scriptText('echo a\0b\n')).toBe('echo ab\n')
+    expect(scriptText('\0\nsops -d kilo.enc.json')).toBe('\nsops -d kilo.enc.json')
+    expect(scriptText('\uFFFD\uFFFD\uFFFD\uFFFD\x07\0\0\x01')).toBe(false)
+    expect(scriptText('\x7fELF\x02\x01\x01')).toBe(false)
+    expect(scriptText('\xcf\xfa\xed\xfe')).toBe(false)
+    expect(scriptText('echo ok\n')).toBe('echo ok\n')
+    const disk: Record<string, string> = {
+      'nul.sh': 'sops -d kilo.enc.json\n\0', './nul.sh': 'sops -d kilo.enc.json\n\0',
+      'n2.sh': '\0\nsops -d kilo.enc.json', './n2.sh': '\0\nsops -d kilo.enc.json',
+    }
+    const read = async (p: string) => (p in disk ? scriptText(disk[p]!) : undefined)
+    for (const c of [
+      'bash nul.sh', './nul.sh', 'source nul.sh', 'cat nul.sh | sh',
+      'sh n2.sh', 'bash n2.sh', 'source n2.sh', '. n2.sh', './n2.sh', 'cat n2.sh | bash', 'sh < n2.sh',
+    ]) expect(await scriptsDenied(c, read)).toBe('reads')
+  })
+
+  test('a compound command or a program that runs a command does not hide a script', async () => {
+    const disk: Record<string, string> = { 'dump.sh': 'sops -d kilo.enc.json\n', './dump.sh': 'sops -d kilo.enc.json\n', './ok.sh': 'echo ok\n', '/abs/dump.sh': 'sops -d kilo.enc.json\n' }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of [
+      'if true; then bash dump.sh; fi',
+      'if bash dump.sh; then echo x; fi',
+      'if false; then :; elif true; then bash dump.sh; fi',
+      'if false; then :; else bash dump.sh; fi',
+      'for i in 1; do bash dump.sh; done',
+      'while true; do bash dump.sh; done',
+      'until false; do bash dump.sh; done',
+      '{ bash dump.sh; }',
+      '! bash dump.sh',
+      'f() { bash dump.sh; }; f',
+      'function f { bash dump.sh; }; f',
+      'git bisect run ./dump.sh',
+      'git bisect run sh -c "bash dump.sh"',
+      'git submodule foreach /abs/dump.sh',
+      'find . -exec bash dump.sh \\;',
+      'find . -ok bash dump.sh \\;',
+      'find . -execdir bash /abs/dump.sh \\;',
+      'watch bash dump.sh',
+      'watch -n 5 "bash dump.sh"',
+    ]) expect(await scriptsDenied(c, read)).toBe('reads')
+    for (const c of [
+      '{ cd sub && bash dump.sh; }',
+      'if cd sub; then bash dump.sh; fi',
+      'git submodule foreach ./dump.sh',
+      'find . -execdir bash dump.sh \\;',
+      'cd sub && git bisect run ./dump.sh',
+    ]) expect(await scriptsDenied(c, read)).toBe('unchecked')
+    for (const c of [
+      'for i in 1 2; do echo $i; done',
+      'if true; then ./ok.sh; fi',
+      'git bisect run ./ok.sh',
+      'find . -name x -exec grep -l y {} +',
+      'watch -n 1 ls',
+      "watch -x echo 'hello; ./missing'",
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+    expect(await scriptsDenied('watch -x bash dump.sh', read)).toBe('reads')
+  })
+
+  test('remote and data text is not checked against local files', async () => {
+    const read = async () => undefined
+    for (const c of [
+      'ssh host "/usr/local/bin/backup.sh --full"',
+      'ssh deploy@10.0.0.5 "cd /srv/app && ./deploy.sh"',
+      'git config remote.origin.url https://example.com/repo.git',
+      'git -c http.proxy=http://proxy:8080 fetch',
+      'npm run build -- --out "dist/a b"',
+      'docker run img sh -c "./entry.sh --x"',
+      'docker run --health-cmd "/bin/check.sh --quick" img',
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+    // What a local shell runs is still read, and the text rules still apply.
+    expect(await scriptsDenied('bash -c "./deploy.sh"', read)).toBe('unchecked')
+    expect(await scriptsDenied('git -c alias.x="!./deploy.sh" x', read)).toBe('unchecked')
+    expect(await scriptsDenied('ssh host "sops -d kilo.enc.json"', read)).toBe('reads')
+    expect(await scriptsDenied('git -c core.pager="sops -d f" log', read)).toBe('reads')
+  })
+
+  test('file text handed to a shell through a substitution or xargs is judged', async () => {
+    const disk: Record<string, string> = { 'dump.sh': 'sops -d kilo.enc.json\n', 'names.txt': 'a.txt\nb.txt\n' }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of [
+      'eval "$(cat dump.sh)"',
+      'eval "$(< dump.sh)"',
+      'eval "$(<dump.sh)"',
+      'eval $(cat dump.sh)',
+      'bash -c "$(cat dump.sh)"',
+      'bash -c $(cat dump.sh)',
+      'sh -c "`cat dump.sh`"',
+      'cat dump.sh | xargs -0 bash -c',
+      'xargs -a dump.sh -I{} sh -c {}',
+      'xargs -a dump.sh -I % sh -c %',
+      'xargs --arg-file=dump.sh sh -c',
+    ]) expect(await scriptsDenied(c, read)).toBe('reads')
+    // A substitution after a `cd` may read another file.
+    expect(await scriptsDenied('cd sub && eval "$(cat dump.sh)"', read)).toBe('unchecked')
+    for (const c of [
+      'eval "$(ssh-agent -s)"',
+      'eval $(ssh-agent)',
+      'bash -c "echo $(cat names.txt)"',
+      'xargs -a names.txt -I{} sh -c "wc -l {}"',
+      'cat names.txt | xargs -I{} bash -c "echo {}"',
+      'ls | xargs wc -l',
+      'docker run img sh -c "$(cat dump.sh)"',
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+  })
+
+  test('a name in a comment is not a rewrite', async () => {
+    expect(uncommented('echo a # main.sh\n# main.sh too\necho "#x" \'#y\' a#b ${#v} $\'\\\'#\' \\#z\n')).toBe('echo a \n\necho "#x" \'#y\' a#b ${#v} $\'\\\'#\' \\#z\n')
+    const disk: Record<string, string | null> = {
+      'main.sh': '. ./lib.sh\necho main\n',
+      '/abs/main.sh': '. ./lib.sh\necho main\n',
+      './lib.sh': '# helpers for main.sh\nf() { :; }\n',
+      '~/.bashrc': 'if [ -f /usr/share/bash-completion/bash_completion ]; then\n  . /usr/share/bash-completion/bash_completion\nfi\n',
+      // bash_completion names a data file next to a shell on stdin; that file
+      // names one the guard cannot read.
+      '/usr/share/bash-completion/bash_completion': '# your .bashrc:\nsed -e x /etc/fstab | sh -c ":"\nprintf "" | sh\n',
+      '/etc/fstab': '/swapfile none swap sw 0 0\n',
+      '/swapfile': null,
+      './lib3.sh': "echo \\$'\\' # main3.sh\n",
+      'main3.sh': '. ./lib3.sh\n',
+    }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of ['source ~/.bashrc', 'bash main.sh', 'bash /abs/main.sh', 'bash main.sh # main.sh', 'bash main3.sh']) expect(await scriptsDenied(c, read)).toBe(undefined)
+    // A real writer still counts.
+    expect(await scriptsDenied('cp x main.sh; bash main.sh', read)).toBe('unchecked')
+    // On the line, a file that cannot be read stays fail-closed.
+    expect(await scriptsDenied('cat /swapfile | sh', read)).toBe('unchecked')
+  })
+
+  test('a redirect without spaces or before the program does not hide a shell', async () => {
+    const disk: Record<string, string | null> = { 'dump.sh': 'sops -d kilo.enc.json\n', 'ok.sh': 'echo hi\n', './ok.sh': 'echo hi\n', 'build.sh': 'echo build\n', 'big.log': null }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of [
+      'sh<dump.sh',
+      'bash<dump.sh',
+      '< dump.sh sh',
+      'FOO=1 <dump.sh sh',
+      '>out.txt bash dump.sh',
+      'cat<dump.sh|sh',
+      'bash<<<$(cat dump.sh)',
+      '2>/dev/null bash dump.sh',
+      'bash <<< "bash dump.sh"',
+    ]) expect(await scriptsDenied(c, read)).toBe('reads')
+    for (const c of [
+      './ok.sh>out.txt',
+      'bash ok.sh>out.txt',
+      './ok.sh 2>&1 | tail -1',
+      'bash ok.sh 2>/dev/null>out.txt',
+      'bash > build.log build.sh',
+      'bash <<< "echo hello"',
+      'echo a>b',
+    ]) expect(await scriptsDenied(c, read)).toBe(undefined)
+  })
+
+  test('a substitution in an unquoted heredoc fed to a shell is judged', async () => {
+    const disk: Record<string, string> = { 'dump.sh': 'sops -d kilo.enc.json\n', 'names.txt': 'a.txt\n' }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of ['bash <<EOF\n$(cat dump.sh)\nEOF', 'sh <<-EOF\n\t`cat dump.sh`\n\tEOF', 'cat <<EOF | sh\n$(< dump.sh)\nEOF']) expect(await scriptsDenied(c, read)).toBe('reads')
+    expect(await scriptsDenied('cd sub && bash <<EOF\n$(cat dump.sh)\nEOF', read)).toBe('unchecked')
+    for (const c of ["bash <<'EOF'\n$(cat dump.sh)\nEOF", 'bash <<"EOF"\n$(cat dump.sh)\nEOF', 'cat <<EOF > out.txt\n$(cat dump.sh)\nEOF', 'bash <<EOF\necho $(cat names.txt)\nEOF'])
+      expect(await scriptsDenied(c, read)).toBe(undefined)
+  })
+
+  test('a #! line or a comment does not make a script a shell on stdin', async () => {
+    const disk: Record<string, string> = {
+      'README.md': 'Run `security find-generic-password -w` to see it.\n',
+      'rel.sh': '#!/usr/bin/env bash\nset -e\nsed -i s/a/b/ README.md\n',
+      './rel.sh': '#!/usr/bin/env bash\nset -e\nsed -i s/a/b/ README.md\n',
+      'dump.sh': '#!/bin/bash\nsops -d kilo.enc.json\n',
+      './dump.sh': '#!/bin/bash\nsops -d kilo.enc.json\n',
+    }
+    const read = async (p: string) => (p in disk ? disk[p]! : /[$*{}]/.test(p) ? null : undefined)
+    for (const c of ['./rel.sh', 'bash rel.sh', 'echo ok # bash missing.sh', 'echo ok # x; bash missing.sh']) expect(await scriptsDenied(c, read)).toBe(undefined)
+    for (const c of ['bash dump.sh', './dump.sh', 'echo a #x\nbash dump.sh']) expect(await scriptsDenied(c, read)).toBe('reads')
+    for (const c of ['echo ${#x}; sops -d f', 'echo a#b; sops -d f', 'echo $#; sops -d f']) expect(bashDenied(c)).toBeTruthy()
+    expect(bashDenied('echo ok # sops -d f')).toBeFalsy()
+  })
+
+  test('a # inside ${…} or backquotes does not hide the command after it', async () => {
+    const lines = [
+      'echo ${x:- #}; sops -d kilo.enc.json',
+      'echo ${x:- #}; security find-generic-password -w',
+      'echo ${x/ #/}; sops -d f',
+      'echo `# x`; sops -d kilo.enc.json',
+      'echo ${x:-${y:- #}}; sops -d f',
+    ]
+    for (const c of lines) expect(bashDenied(c)).toBeTruthy()
+    const disk: Record<string, string> = Object.fromEntries(lines.map((l, i) => [`d${i}.sh`, `#!/bin/bash\n${l}\n`]))
+    const read = async (p: string) => (p in disk ? disk[p]! : undefined)
+    for (const f of Object.keys(disk)) expect(await scriptsDenied(`bash ${f}`, read)).toBe('reads')
+    // A comment still ends a line after the span closes.
+    expect(bashDenied('echo ${x:-a} # sops -d f')).toBeFalsy()
+    expect(bashDenied('echo `true` # sops -d f')).toBeFalsy()
+    // The rewrite count sees the same text: a name after `${x:- #}` counts.
+    expect(uncommented('echo ${x:- #}; cp a main.sh\n# main.sh\n')).toBe('echo ${x:- #}; cp a main.sh\n\n')
+    // A `#` right after a backquote stays text (round 11), which keeps more.
+    expect(uncommented('echo `# x` main.sh')).toBe('echo `# x` main.sh')
+  })
+
+  test('a # right after a closing ) or backquote does not hide the command after it', async () => {
+    const lines = [
+      'echo $(true)#; sops -d f',
+      'echo `true`#; sops -d f',
+      'echo a`true`#b; sops -d f',
+      'echo $((1))#; sops -d f',
+      'echo <(true)#; sops -d f',
+      'x=$(true)#; sops -d f',
+    ]
+    for (const c of lines) expect(bashDenied(c)).toBeTruthy()
+    const disk: Record<string, string> = { '/abs/s.sh': '#!/bin/bash\necho $(true)#; sops -d kilo.enc.json\n' }
+    const read = async (p: string) => (p in disk ? disk[p]! : undefined)
+    expect(await scriptsDenied('bash /abs/s.sh', read)).toBe('reads')
+    // The rewrite count keeps the text after such a `#`.
+    expect(uncommented('echo $(true)#; cp a main.sh')).toBe('echo $(true)#; cp a main.sh')
+    // A comment after a blank still ends the line.
+    expect(bashDenied('echo ok # sops -d f')).toBeFalsy()
+    expect(bashDenied('echo `true` # sops -d f')).toBeFalsy()
+    expect(bashDenied('echo $(true) # sops -d f')).toBeFalsy()
+    expect(bashDenied('echo ok;# sops -d f')).toBeFalsy()
+  })
+
+  test('a script reader that throws leaves the file unchecked', async () => {
+    expect(await scriptsDenied('bash x.sh', async () => { throw new Error('boom') })).toBe('unchecked')
+    expect(await scriptsDenied('ls', async () => { throw new Error('boom') })).toBe(undefined)
   })
 })

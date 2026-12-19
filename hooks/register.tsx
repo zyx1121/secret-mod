@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { SecretMeta, SecretRequest } from '../types'
-import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseDump, parseItems, parseMeta, PREFIX, readsKeychain, toHex, variants, writesFile, bashDenied } from './secrets'
+import { envFor, envPrefix, FIELD, globalValues, type Item, keychainAttr, MIN_GLOBAL, mask, maskDeep, metaKey, pairValues, parseDump, parseItems, parseMeta, PREFIX, readsKeychain, scriptsDenied, scriptText, toHex, variants, writesFile, bashDenied } from './secrets'
 
 // Values never leave this module: the model gets names, env var names and
 // masked output only.
@@ -244,6 +244,47 @@ const DENY =
   'Use mcp__secret-mod__run with secrets ["<name>"] and read the value from its env var instead; ' +
   'mcp__secret-mod__list shows the names. Reading attributes without -w or -g is fine.'
 
+const SCRIPT_UNCHECKED =
+  'secret-mod: this command runs a script file that secret-mod cannot check (it is missing, over 4 MiB, named through a variable or a glob, ' +
+  'named by a relative path after a `cd`, or named again by the same command, which may rewrite it first). ' +
+  'Run an existing script on its own line by its literal absolute path.'
+
+let home: string | undefined
+async function homeDir($: any): Promise<string | undefined> {
+  if (home) return home
+  const r = await $.process.run(['sh', '-c', 'printf %s "$HOME"'], { timeoutMs: 5_000 })
+  const h = String(r.stdout).trim()
+  return r.exitCode === 0 && h.startsWith('/') ? (home = h) : undefined
+}
+
+// A file a command line runs, as the guard judges it: its text, false for a
+// binary or a directory, undefined for no such file, null when it cannot be
+// read. A relative path is under the session's working directory, which
+// follows the shell's `cd`.
+async function readScript($: any, path: string): Promise<string | false | null | undefined> {
+  if (path === '' || /[$`*?[\]{}]/.test(path)) return null
+  if (path.startsWith('~')) {
+    const h = path === '~' || path.startsWith('~/') ? await homeDir($) : undefined
+    if (!h) return null
+    path = h + path.slice(1)
+  }
+  let st
+  try {
+    st = await $.fs.stat(path)
+  } catch {
+    return undefined
+  }
+  if (!st || st.kind === 'other') return undefined
+  if (st.kind === 'dir') return false
+  // A read over 4 MiB rejects: such a file is judged by its first bytes, and
+  // one that holds text is not checked.
+  if (st.size > 4 * 1024 * 1024) {
+    const r = await $.process.run(['head', '-c', '80', path], { timeoutMs: 5_000 })
+    return r.exitCode === 0 && scriptText(String(r.stdout)) === false ? false : null
+  }
+  return scriptText(String(await $.fs.read(path)))
+}
+
 async function save($: any, req: SecretRequest): Promise<string | undefined> {
   const draft = drafts[req.id] ?? {}
   const account = req.account ? (draft.account ?? '').trim() : 'token'
@@ -411,6 +452,10 @@ export const register: Register = on => {
   // result that carries a kilo/ value, failed calls included, is masked.
   on('tool.call', async ($, e: any, next) => {
     if (e.tool === 'Bash' && typeof e.command === 'string' && bashDenied(e.command)) return { deny: DENY }
+    if (e.tool === 'Bash' && typeof e.command === 'string') {
+      const s = await scriptsDenied(e.command, p => readScript($, p)).catch(() => 'unchecked' as const)
+      if (s) return { deny: s === 'reads' ? DENY : SCRIPT_UNCHECKED }
+    }
     const r: any = await next(e)
     if (!r || r.deny !== undefined) return r
     // The command may have stored a value: it is masked from this result on.
